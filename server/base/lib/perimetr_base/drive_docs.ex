@@ -1,0 +1,1039 @@
+defmodule PerimetrBase.DriveDocs do
+  @moduledoc false
+  # Private RPC for the document gateway. Capabilities stay in this process.
+  # Every call reauthorizes the browser session that received the capability.
+  use GenServer
+
+  alias PerimetrBase.{DataFiles, Drive, DriveEditor, DriveRecovery}
+  alias PerimetrBase.{Locale, Password, RuntimeConfig}
+  alias PerimetrDrive, as: D
+
+  # One block. Base64 of a full block fits in a frame.
+  @limit 1_048_576
+  @frame 2_000_000
+  # Idle seconds. Every successful call renews the capability.
+  @ttl 1200
+  @sweep 60_000
+  @per_user 50
+  # Recovery requests remembered by one capability. None is ever forgotten.
+  @receipts 64
+  @acceptors 8
+  @errors ~w(not_found forbidden unauthorized conflict locked too_large unsupported
+             invalid_input busy already_exists)a
+  @recovery ~w(recovery_begin recovery_chunk recovery_finish)a
+  # A restart begins on the exact current file, so it is not in @recovery.
+  @writes ~w(opened save begin chunk finish abandon outcome restart_begin)a ++ @recovery
+
+  def config!(get \\ &System.get_env/1) do
+    case {get.("CLOUD_DOCS_KEY"), get.("CLOUD_DOCS_ORIGIN")} do
+      {nil, nil} ->
+        nil
+
+      {key, origin} ->
+        with true <- is_binary(key) and Regex.match?(~r/\A[0-9a-fA-F]{64}\z/, key),
+             true <- is_binary(origin),
+             [_, host, port] <-
+               Regex.run(~r/\Ahttps:\/\/([0-9.]{7,15}):([1-9][0-9]{0,4})\z/, origin),
+             true <- String.to_integer(port) <= 65535 do
+          RuntimeConfig.private!(host)
+          %{key: key, origin: origin}
+        else
+          _ -> raise ArgumentError, "invalid CLOUD_DOCS_KEY or CLOUD_DOCS_ORIGIN"
+        end
+    end
+  end
+
+  def start_link(dir), do: GenServer.start_link(__MODULE__, dir, name: __MODULE__)
+
+  # Nil unless the service is running.
+  def origin do
+    :ets.lookup_element(__MODULE__, :origin, 2)
+  rescue
+    ArgumentError -> nil
+  end
+
+  def mode(name) do
+    case String.downcase(Path.extname(name), :ascii) do
+      ext when ext in [".docx", ".xlsx", ".pptx"] -> :edit
+      ".pdf" -> :view
+      _ -> nil
+    end
+  end
+
+  def issue(ctx, id, version) do
+    d = Drive.handle()
+
+    with true <- D.Input.node_id?(id) and version in 1..2_147_483_647,
+         {:ok, {%{kind: :file} = file, level}} <- D.rights(d, ctx.session, id),
+         mode when not is_nil(mode) <- mode(file.name),
+         {:head, ^version} <- {:head, file.version},
+         {:ok, %{size: size}} <- D.open_file(d, ctx.session, id, version),
+         :ok <- size(size) do
+      [_, _, sid] = String.split(ctx.session, ":", parts: 3)
+
+      GenServer.call(
+        __MODULE__,
+        {:issue,
+         %{
+           session: ctx.session,
+           sid: sid,
+           user: ctx.user["id"],
+           file: file,
+           edit: mode == :edit and level in [:owner, :write],
+           upload: nil,
+           # The last normal upload, even after a newer head ended it. A recovery
+           # of its edits may name it.
+           normal: nil,
+           # Oldest version whose edits this capability may still recover.
+           base: version,
+           recovery: nil,
+           # Outcomes by {request_id, version}: {:published, reply} or, when the
+           # commit result is unknown, {:uncertain, upload, total}.
+           receipts: %{},
+           # Peer capability digests by {request_id, version}, for mixed requests.
+           peers: %{},
+           # Normal uploads by {request_id, version}, for requests that named one.
+           originals: %{},
+           # Set once this grant has an editor: the version it opened.
+           opened: nil,
+           lang: Locale.current()
+         }}
+      )
+    else
+      {:error, _} = error -> error
+      {:head, _} -> {:error, :conflict}
+      _ -> {:error, :invalid_input}
+    end
+  end
+
+  # Appends the content of an older version. It runs in this process: a room keeps
+  # its grants until its last export is settled, and no editor can start meanwhile.
+  def rollback(ctx, id, source, expected, confirmed) do
+    request = {:rollback, ctx, id, source, expected, confirmed}
+    if origin(), do: GenServer.call(__MODULE__, request, 30_000), else: restore(request)
+  end
+
+  defp restore({:rollback, ctx, id, source, expected, confirmed}),
+    do: DriveEditor.rollback(ctx.session, id, source, expected, confirmed)
+
+  defp size(0), do: {:error, :unsupported}
+  defp size(n), do: if(n > D.max_size(), do: {:error, :too_large}, else: :ok)
+
+  @impl true
+  def init(dir) do
+    # Read the key here. Supervisor reports print child arguments.
+    %{key: key, origin: origin} = config!()
+    Process.flag(:trap_exit, true)
+
+    {:ok, socket} =
+      :gen_tcp.listen(0, [
+        :binary,
+        ip: {127, 0, 0, 1},
+        packet: 4,
+        packet_size: @frame,
+        active: false,
+        send_timeout: 5000,
+        send_timeout_close: true
+      ])
+
+    {:ok, port} = :inet.port(socket)
+    :ets.new(__MODULE__, [:named_table, :protected, read_concurrency: true])
+    :ets.insert(__MODULE__, {:origin, origin})
+    for _ <- 1..@acceptors, do: spawn_link(fn -> accept(socket, key) end)
+    DataFiles.publish_port!(dir, port)
+    Process.send_after(self(), :sweep, @sweep)
+    {:ok, %{dir: dir, caps: %{}}}
+  end
+
+  # Database work runs here one call at a time. A check can therefore never
+  # see a published version before the capabilities have moved to it.
+  @impl true
+  def handle_call({:issue, entry}, _, state) do
+    caps = live(state.caps)
+
+    if Enum.count(caps, fn {_, e} -> e.user == entry.user end) < @per_user do
+      cap = Password.token()
+      caps = Map.put(caps, Password.digest(cap), Map.put(entry, :expires, now() + @ttl))
+      {:reply, {:ok, cap}, %{state | caps: caps}}
+    else
+      {:reply, {:error, :busy}, %{state | caps: caps}}
+    end
+  end
+
+  def handle_call({:rollback, ctx, id, _, _, _} = request, _, state) do
+    reply =
+      try do
+        with {:ok, {_, level}} when level in [:owner, :write] <-
+               D.rights(Drive.handle(), ctx.session, id),
+             [] <- editors(live(state.caps), id) do
+          restore(request)
+        else
+          {:ok, _} -> {:error, :forbidden}
+          {:error, _} = error -> error
+          users -> {:error, {:editing, DriveEditor.names(users)}}
+        end
+      catch
+        _, _ -> {:error, :unavailable}
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:rpc, request}, _, state) do
+    {reply, caps} =
+      try do
+        run(request, state.caps)
+      catch
+        _, _ -> {{:error, :unavailable}, state.caps}
+      end
+
+    {:reply, reply, %{state | caps: caps}}
+  end
+
+  @impl true
+  def handle_info({:EXIT, _, _}, state), do: {:stop, {:shutdown, :listener}, state}
+
+  def handle_info(:sweep, state) do
+    Process.send_after(self(), :sweep, @sweep)
+    {:noreply, %{state | caps: live(state.caps)}}
+  end
+
+  def handle_info(_, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_, state), do: File.rm(DataFiles.port_path(state.dir))
+
+  @impl true
+  def format_status(status) do
+    Map.new(status, fn
+      {key, _} when key in [:state, :message] -> {key, :redacted}
+      other -> other
+    end)
+  end
+
+  defp editors(caps, id) do
+    for {_, %{opened: version, file: %{id: ^id}, user: user}} <- caps,
+        version != nil,
+        uniq: true,
+        do: user
+  end
+
+  defp now, do: System.monotonic_time(:second)
+
+  defp live(caps) do
+    now = now()
+    Map.reject(caps, fn {_, e} -> e.expires <= now end)
+  end
+
+  # Authenticated gateway only. Revocation grants no access and never publishes
+  # or discards an upload. It also works after logout or a head change.
+  defp run({:release, cap}, caps), do: {{:ok, %{}}, Map.delete(caps, Password.digest(cap))}
+
+  defp run(request, caps) do
+    key = Password.digest(elem(request, 1))
+
+    with {:ok, entry} <- fetch(caps, key),
+         {:ok, user, edit} <- authorize(elem(request, 0), entry),
+         :ok <- permit(elem(request, 0), edit),
+         {{:ok, _} = reply, caps} <- act(request, entry, user, edit, key, caps) do
+      {reply, put_in(caps[key].expires, now() + @ttl)}
+    else
+      # An error renews nothing, but it may leave a receipt.
+      {{:error, _} = error, caps} -> {error, caps}
+      error -> {error, caps}
+    end
+  end
+
+  defp permit(op, false) when op in @writes, do: {:error, :forbidden}
+  defp permit(_, _), do: :ok
+
+  defp fetch(caps, key) do
+    now = now()
+
+    case caps[key] do
+      %{expires: expires} = entry when expires > now -> {:ok, entry}
+      _ -> {:error, :forbidden}
+    end
+  end
+
+  # Recovery needs the same session and write rights to the same file and its
+  # current folder, but not the pinned descriptor. Drive checks what changed.
+  defp authorize(op, %{session: session, file: file} = entry) when op in @recovery do
+    d = Drive.handle()
+
+    with {:ok, user} <- account(entry),
+         {:ok, {%{parent_id: parent}, level}} <- D.rights(d, session, file.id),
+         {:ok, {_, folder}} <- D.rights(d, session, parent) do
+      {:ok, user, entry.edit and level in [:owner, :write] and folder in [:owner, :write]}
+    end
+  end
+
+  # The original may have changed. Its rights are checked by the transaction that
+  # looks for the outcome.
+  defp authorize(:outcome, entry) do
+    with {:ok, user} <- account(entry), do: {:ok, user, entry.edit}
+  end
+
+  # The descriptor covers name, location and head version. An issued view
+  # never becomes editable, and a lost write right applies at once.
+  defp authorize(_, %{session: session, file: file} = entry) do
+    with {:ok, user} <- account(entry),
+         {:ok, {^file, level}} <- D.rights(Drive.handle(), session, file.id) do
+      {:ok, user, entry.edit and level in [:owner, :write]}
+    else
+      {:error, _} = error -> error
+      {:ok, {_, _}} -> {:error, :conflict}
+    end
+  end
+
+  defp account(%{session: session, sid: sid, user: id}) do
+    case Drive.context(sid) do
+      {:ok, %{session: ^session, user: %{"id" => ^id} = user}} -> {:ok, user}
+      {:error, _} = error -> error
+      _ -> {:error, :forbidden}
+    end
+  end
+
+  defp act(
+         {:save, _, version, bytes},
+         %{file: %{version: version} = old} = entry,
+         _,
+         _,
+         key,
+         caps
+       ),
+       do: advance(DriveEditor.publish(entry.session, old, bytes), old, key, caps)
+
+  # The gateway gives this person an editor now. Their opening version is stored
+  # once and never follows the saves of the session.
+  defp act({:opened, _}, %{opened: nil, file: file} = entry, _, _, key, caps) do
+    case DriveEditor.opened(entry.session, file) do
+      :ok -> {{:ok, %{version: file.version}}, put_in(caps[key].opened, file.version)}
+      error -> {error, caps}
+    end
+  end
+
+  defp act({:opened, _}, %{opened: version}, _, _, _, caps),
+    do: {{:ok, %{version: version}}, caps}
+
+  # A capability holds one upload. Beginning again abandons the previous one.
+  defp act({:begin, _, version, total}, %{file: %{version: version}} = entry, _, _, key, caps) do
+    target = {:version, entry.file.id, version}
+
+    case D.begin_upload(DriveEditor.docs_handle(entry.file), entry.session, target, total, :fresh) do
+      {:ok, %{id: id}} ->
+        upload = %{id: id, version: version, total: total}
+        {{:ok, %{upload: id}}, update_in(caps[key], &%{&1 | upload: upload, normal: upload})}
+
+      error ->
+        {error, caps}
+    end
+  end
+
+  defp act(
+         {:chunk, _, id, offset, bytes},
+         %{upload: %{id: id, version: version}, file: %{version: version}} = entry,
+         _,
+         _,
+         _,
+         caps
+       ) do
+    case D.chunk(DriveEditor.docs_handle(entry.file), entry.session, id, offset, bytes) do
+      {:ok, next} -> {{:ok, %{offset: next}}, caps}
+      error -> {error, caps}
+    end
+  end
+
+  defp act(
+         {:finish, _, id, version, total},
+         %{
+           upload: %{id: id, version: version, total: total},
+           file: %{version: version} = old
+         } = entry,
+         _,
+         _,
+         key,
+         caps
+       ),
+       do: advance(DriveEditor.publish_upload(entry.session, old, total, id), old, key, caps)
+
+  # The gateway names the other user whose edits are in this upload. The peer's
+  # session and rights are checked by the transaction that publishes it.
+  defp act(
+         {:finish, _, id, version, total, peer},
+         %{
+           upload: %{id: id, version: version, total: total},
+           file: %{version: version} = old
+         } = entry,
+         _,
+         _,
+         key,
+         caps
+       ) do
+    case peer(caps, key, Password.digest(peer), old) do
+      {:ok, peer} ->
+        advance(DriveEditor.publish_upload(entry.session, old, total, id, peer), old, key, caps)
+
+      error ->
+        {error, caps}
+    end
+  end
+
+  defp act(
+         {:abandon, _, id, version, total},
+         %{upload: %{id: id, version: version, total: total}, file: %{version: version} = file} =
+           entry,
+         _,
+         _,
+         key,
+         caps
+       ) do
+    case D.abandon(
+           DriveEditor.docs_handle(file),
+           entry.session,
+           {:version, file.id, version},
+           total,
+           id
+         ) do
+      :ok -> {{:ok, %{}}, update_in(caps[key], &%{&1 | upload: nil, normal: nil})}
+      error -> {error, caps}
+    end
+  end
+
+  # The gateway lost the reply to a finish. A receipt proves the commit, whatever
+  # happened to the file since. If the commit result never reached this process
+  # either, the capabilities catch up, but only while the file is exactly what
+  # that finish published. A renamed file or a later head is never adopted. Then
+  # only the publisher's upload and base follow the proof, not its descriptor.
+  defp act({:outcome, _, upload, version}, %{file: file} = entry, _, _, key, caps) do
+    held = file.version == version and match?(%{id: ^upload, version: ^version}, entry.upload)
+    # A base above the pinned version comes only from an earlier proof here. One
+    # upload published that version, so a receipt for it names the same upload.
+    proven = file.version == version and entry.base > version
+    total = if held, do: entry.upload.total
+    published = %{file | version: version + 1}
+
+    case DriveEditor.outcome(entry.session, file.id, upload, version, total) do
+      {:ok, {:committed, ^published}} when held or proven ->
+        {_, caps} = advance({:ok, published}, file, key, caps)
+        {{:ok, %{state: :committed, version: version + 1}}, caps}
+
+      {:ok, {:committed, _}} when held ->
+        {{:ok, %{state: :committed, version: version + 1}}, spend(caps, key, version)}
+
+      {:ok, {:committed, _}} ->
+        {{:ok, %{state: :committed, version: version + 1}}, caps}
+
+      {:ok, :staged} ->
+        {{:ok, %{state: :staged}}, caps}
+
+      error ->
+        {error, caps}
+    end
+  end
+
+  # A known request is answered from its receipt, even after later saves. The
+  # caller has already rechecked the original and its current folder. The handle
+  # rechecks a peer in the transaction of every step, including a replay. The copy
+  # refuses a late finish of the normal upload that the request names.
+  defp act({:recovery_begin, _, version, total, request, peer}, entry, _, _, key, caps) do
+    receipt = request && {request.id, version}
+
+    claim =
+      request &&
+        %{version: version, request: request.id, upload: request.upload, restart: false}
+
+    with {:ok, peer, author} <- contributor(caps, key, entry, peer),
+         :ok <- bound(entry, receipt, peer),
+         {:ok, original} <- original(entry, receipt, total, claim) do
+      handle = store(entry, author)
+
+      plan = %{
+        receipt: receipt,
+        claim: claim,
+        target: {:beside, %{entry.file | version: version}},
+        total: total,
+        peer: peer,
+        author: author,
+        original: original
+      }
+
+      # Neither author may recover a version older than their own last save.
+      entry = if peer, do: %{entry | base: max(entry.base, caps[peer].base)}, else: entry
+
+      case receipt && entry.receipts[receipt] do
+        nil ->
+          if receipt != nil and full?(entry, receipt, peer, original),
+            do: {{:error, :busy}, caps},
+            else: stage_recovery(plan, entry, key, caps)
+
+        {:published, copy} ->
+          {replay(handle, entry, copy), caps}
+
+        {:uncertain, upload, staged} ->
+          case unpublished(handle, entry, upload, staged) do
+            :ok -> stage_recovery(plan, entry, key, caps)
+            {:error, :conflict} -> settle(plan, entry, key, caps)
+            error -> {error, caps}
+          end
+      end
+    else
+      error -> {error, caps}
+    end
+  end
+
+  # The gateway lost its grants. It has verified the original authors, name and
+  # version in its private record, and holds new grants of the same authors. Base
+  # checks those grants and its own receipts. The version may be older than any
+  # this grant held, and the original may be unchanged. The result is always a
+  # copy. Its receipt is in the database only, so the grant remembers none.
+  defp act(
+         {:restart_begin, _, version, total, original, peer},
+         %{file: file} = entry,
+         _,
+         _,
+         key,
+         caps
+       ) do
+    claim = %{
+      version: version,
+      request: original.request,
+      upload: original.upload,
+      restart: true
+    }
+
+    with true <- version <= file.version,
+         {:ok, peer, author} <- contributor(caps, key, entry, peer),
+         :ok <- distinct(entry, author),
+         :ok <- bound(entry, {original.request, version}, peer),
+         {:ok, nil} <- DriveRecovery.prior(file.id, entry.session, author, claim) do
+      # The mark keeps this descriptor different from every current node. Drive
+      # refuses a copy beside an original that still equals its descriptor.
+      former = Map.merge(file, %{version: version, name: original.name, restart: true})
+
+      plan = %{
+        receipt: nil,
+        claim: claim,
+        target: {:beside, former},
+        total: total,
+        peer: peer,
+        author: author,
+        original: nil
+      }
+
+      begin_recovery(plan, entry, key, caps)
+    else
+      false -> {{:error, :conflict}, caps}
+      {:ok, {:committed, version}} -> {{:ok, %{state: :committed, version: version}}, caps}
+      {:ok, {:copy, copy}} -> {{:ok, copy}, caps}
+      error -> {error, caps}
+    end
+  end
+
+  defp act(
+         {:recovery_chunk, _, id, offset, bytes, peer},
+         %{recovery: %{id: id}} = entry,
+         _,
+         _,
+         key,
+         caps
+       ) do
+    with {:ok, author} <- same_contributor(caps, key, entry, peer),
+         {:ok, next} <- D.chunk(store(entry, author), entry.session, id, offset, bytes) do
+      {{:ok, %{offset: next}}, caps}
+    else
+      error -> {error, caps}
+    end
+  end
+
+  # The capability never follows the copy. Its upload is spent, so a repeated
+  # finish cannot publish twice.
+  defp act(
+         {:recovery_finish, _, id, version, total, peer},
+         %{
+           recovery:
+             %{id: id, target: {:beside, %{version: version}} = target, total: total} = recovery
+         } = entry,
+         _,
+         _,
+         key,
+         caps
+       ) do
+    with {:ok, author} <- same_contributor(caps, key, entry, peer),
+         handle = store(entry, author, recovery.claim),
+         {:ok, copy} <- D.publish(handle, entry.session, target, total, id) do
+      reply = Map.take(copy, [:version, :id, :name])
+      caps = record(caps, key, recovery.receipt, {:published, reply})
+      {{:ok, reply}, put_in(caps[key].recovery, nil)}
+    else
+      # The transaction may have committed before its connection failed.
+      {:error, :unavailable} = error ->
+        {error, record(caps, key, recovery.receipt, {:uncertain, recovery.id, total})}
+
+      error ->
+        {error, caps}
+    end
+  end
+
+  defp act(request, _, _, _, _, caps) when elem(request, 0) in @writes,
+    do: {{:error, :conflict}, caps}
+
+  # A read may stop early at a block boundary. The caller continues from there.
+  defp act({:read, _, offset}, %{file: file} = entry, _, _, _, caps) do
+    reply =
+      with {:ok, bytes} <-
+             D.read_chunk(
+               Drive.handle(),
+               entry.session,
+               file.id,
+               file.version,
+               offset,
+               D.block_size()
+             ),
+           do: {:ok, %{data: Base.encode64(bytes)}}
+
+    {reply, caps}
+  end
+
+  defp act({op, _}, %{file: file} = entry, user, edit, _, caps) do
+    info = %{
+      id: file.id,
+      version: file.version,
+      name: file.name,
+      user: to_string(user["id"]),
+      label: user["name"],
+      edit: edit,
+      lang: entry.lang
+    }
+
+    reply =
+      case op do
+        :open ->
+          with {:ok, bytes} <- DriveEditor.read(entry.session, file),
+               do: {:ok, Map.put(info, :data, Base.encode64(bytes))}
+
+        :info ->
+          with {:ok, %{size: size}} <-
+                 D.open_file(Drive.handle(), entry.session, file.id, file.version),
+               do: {:ok, Map.put(info, :size, size)}
+
+        :check ->
+          {:ok, info}
+      end
+
+    {reply, caps}
+  end
+
+  # Another live edit capability for exactly the same descriptor.
+  defp peer(caps, key, other, file) do
+    with true <- other != key,
+         {:ok, %{edit: true, file: ^file, session: session, user: user}} <- fetch(caps, other) do
+      {:ok, {session, to_string(user)}}
+    else
+      _ -> {:error, :forbidden}
+    end
+  end
+
+  # The digest of the peer and its {session, account ID}. A single author has neither.
+  defp contributor(_, _, _, nil), do: {:ok, nil, nil}
+
+  defp contributor(caps, key, %{file: file}, peer) do
+    digest = Password.digest(peer)
+    with {:ok, author} <- peer(caps, key, digest, file), do: {:ok, digest, author}
+  end
+
+  # Staged blocks stay with the peer they began with, or with none.
+  defp same_contributor(caps, key, %{recovery: %{peer: known}} = entry, peer) do
+    case contributor(caps, key, entry, peer) do
+      {:ok, ^known, author} -> {:ok, author}
+      {:ok, _, _} -> {:error, :forbidden}
+      error -> error
+    end
+  end
+
+  # After a restart the peer is the second author, not another grant of the first.
+  defp distinct(_, nil), do: :ok
+
+  defp distinct(%{user: user}, {_, account}),
+    do: if(to_string(user) == account, do: {:error, :forbidden}, else: :ok)
+
+  # A handle that checks the session and rights of a peer in every transaction. A
+  # claim adds the durable receipt and belongs only to a publication.
+  defp store(entry, author, claim \\ nil)
+  defp store(_, nil, nil), do: DriveRecovery.handle()
+
+  defp store(entry, author, claim),
+    do: DriveRecovery.handle(entry.file.id, entry.session, author, claim)
+
+  # A request also stays with its peer or with none, even once it is published.
+  defp bound(_, nil, _), do: :ok
+
+  defp bound(%{peers: peers, receipts: receipts, recovery: recovery}, receipt, peer) do
+    same =
+      case {peers, receipts, recovery} do
+        {%{^receipt => known}, _, _} -> known == peer
+        {_, %{^receipt => _}, _} -> peer == nil
+        {_, _, %{receipt: ^receipt, peer: known}} -> known == peer
+        _ -> true
+      end
+
+    if same, do: :ok, else: {:error, :forbidden}
+  end
+
+  # The normal upload that a request names, or nil. It must be the last one of this
+  # grant, for exactly this version and size. A known request keeps the one it
+  # began with, or none, whatever the grant has staged since.
+  defp original(_, nil, _, _), do: {:ok, nil}
+
+  defp original(entry, receipt, total, %{upload: upload, version: version}) do
+    expected =
+      case entry do
+        %{originals: %{^receipt => known}} -> known
+        %{receipts: %{^receipt => _}} -> nil
+        %{recovery: %{receipt: ^receipt}} -> nil
+        _ -> if upload, do: entry.normal
+      end
+
+    case expected do
+      %{id: ^upload, version: ^version, total: ^total} -> {:ok, expected}
+      nil when upload == nil -> {:ok, nil}
+      _ -> {:error, :conflict}
+    end
+  end
+
+  defp full?(%{receipts: receipts} = entry, receipt, peer, original) do
+    map_size(receipts) >= @receipts or
+      Enum.any?([{peer, entry.peers}, {original, entry.originals}], fn {value, known} ->
+        value != nil and map_size(known) >= @receipts and not is_map_key(known, receipt)
+      end)
+  end
+
+  # The edits started from a version this capability held. Name and folder are
+  # the same in all of them, because only a save can move a capability.
+  # Once the grant advances, only an already admitted logical recovery
+  # can restart under its old version. Never lower the grant's base. A base above
+  # the pinned version is a proven publication, where later edits may start.
+  defp stage_recovery(%{receipt: receipt} = plan, entry, key, caps) do
+    {:beside, %{version: version}} = plan.target
+    admitted = receipt != nil and match?(%{receipt: ^receipt}, entry.recovery)
+
+    with true <-
+           admitted or (version >= entry.base and version <= max(entry.base, entry.file.version)),
+         {:ok, nil} <- published(plan, entry) do
+      begin_recovery(plan, entry, key, caps)
+    else
+      # Without its own receipt a grant learns nothing about the copy.
+      {:error, _} = error -> {error, caps}
+      _ -> {{:error, :conflict}, caps}
+    end
+  end
+
+  defp published(%{claim: nil}, _), do: {:ok, nil}
+
+  defp published(%{claim: claim, author: author}, entry),
+    do: DriveRecovery.prior(entry.file.id, entry.session, author, claim)
+
+  # The upload of an unknown commit is gone. Only the durable receipt proves that
+  # the same authors published it.
+  defp settle(plan, entry, key, caps) do
+    case published(plan, entry) do
+      {:ok, {:copy, copy}} -> {{:ok, copy}, record(caps, key, plan.receipt, {:published, copy})}
+      # Nothing was published, or the normal upload was. Its own outcome tells.
+      {:ok, _} -> {{:error, :conflict}, caps}
+      error -> {error, caps}
+    end
+  end
+
+  defp begin_recovery(plan, entry, key, caps) do
+    %{receipt: receipt, peer: peer, original: original, total: total, target: target} = plan
+
+    case D.begin_upload(store(entry, plan.author), entry.session, target, total, :fresh) do
+      {:ok, %{id: id}} ->
+        recovery = %{
+          id: id,
+          target: target,
+          total: total,
+          receipt: receipt,
+          peer: peer,
+          claim: plan.claim
+        }
+
+        receipts = Map.delete(entry.receipts, receipt)
+        peers = if peer && receipt, do: Map.put(entry.peers, receipt, peer), else: entry.peers
+
+        originals =
+          if original, do: Map.put(entry.originals, receipt, original), else: entry.originals
+
+        caps =
+          update_in(
+            caps[key],
+            &%{&1 | recovery: recovery, receipts: receipts, peers: peers, originals: originals}
+          )
+
+        {{:ok, %{upload: id}}, caps}
+
+      error ->
+        {error, caps}
+    end
+  end
+
+  defp record(caps, _, nil, _), do: caps
+
+  defp record(caps, key, receipt, outcome),
+    do: update_in(caps[key].receipts, &Map.put(&1, receipt, outcome))
+
+  # The original reply, only while the copy is still visible under that name.
+  defp replay(handle, entry, %{id: id, name: name} = copy) do
+    case D.rights(handle, entry.session, id) do
+      {:ok, {%{id: ^id, name: ^name}, level}} when level in [:owner, :write] -> {:ok, copy}
+      {:ok, {_, :read}} -> {:error, :forbidden}
+      {:ok, _} -> {:error, :conflict}
+      error -> error
+    end
+  end
+
+  # Publication consumes an upload. An empty block at its end is always refused,
+  # but only a staged upload is refused for its offset or the block. A missing one
+  # may have been published. The probe waits for the lock of an unfinished commit.
+  defp unpublished(handle, entry, id, total) do
+    case D.chunk(handle, entry.session, id, total, "") do
+      {:error, reason} when reason in [:conflict, :invalid_input] -> :ok
+      {:error, :not_found} -> {:error, :conflict}
+      {:error, _} = error -> error
+    end
+  end
+
+  # All capabilities for the old head follow it. Their uploads targeted that
+  # head and can no longer be published. The publisher's own edits are in the new
+  # head and need no recovery, unless it had staged edits of another one. Other
+  # editors may still hold edits of an older one.
+  defp advance({:ok, new}, old, key, caps) do
+    caps =
+      Map.new(caps, fn
+        {key, %{file: ^old} = e} -> {key, %{e | file: new, upload: nil}}
+        other -> other
+      end)
+
+    {{:ok, %{version: new.version}}, spend(caps, key, old.version)}
+  end
+
+  defp advance(error, _, _, caps), do: {error, caps}
+
+  # The publisher's edits of the saved version are in the next one. Neither its
+  # own staging of them nor a mixed one it contributed to may become a copy.
+  defp spend(caps, key, saved) do
+    caps = update_in(caps[key], &%{&1 | base: saved + 1, upload: nil})
+
+    Map.new(caps, fn
+      {k, %{recovery: %{target: {:beside, %{version: ^saved}}, peer: peer}} = e}
+      when key in [k, peer] ->
+        {k, %{e | recovery: nil}}
+
+      other ->
+        other
+    end)
+  end
+
+  # Acceptors catch everything, so a request never reaches a crash report.
+  defp accept(socket, key) do
+    case :gen_tcp.accept(socket) do
+      {:ok, client} ->
+        serve(client, key)
+        accept(socket, key)
+
+      {:error, :closed} ->
+        :ok
+
+      _ ->
+        Process.sleep(100)
+        accept(socket, key)
+    end
+  end
+
+  defp serve(client, key) do
+    reply =
+      try do
+        with {:ok, packet} <- :gen_tcp.recv(client, 0, 10_000),
+             {:ok, request} <- decode(packet, key),
+             do: GenServer.call(__MODULE__, {:rpc, request}, 60_000)
+      catch
+        _, _ -> {:error, :unavailable}
+      end
+
+    :gen_tcp.send(client, encode(reply))
+  catch
+    _, _ -> :ok
+  after
+    :gen_tcp.close(client)
+  end
+
+  defp decode(packet, key) do
+    with {:ok, %{"key" => given} = request} when is_binary(given) <- Jason.decode(packet),
+         true <- Plug.Crypto.secure_compare(given, key) do
+      parse(request)
+    else
+      _ -> {:error, :forbidden}
+    end
+  end
+
+  # Only finish and recovery check a peer. Any other operation refuses one, never
+  # ignores it. Recovery requests always carry the field, nil for a single author.
+  defp parse(%{"op" => op, "peer" => peer} = params)
+       when op in ~w(finish restart_begin recovery_begin recovery_chunk recovery_finish) do
+    with true <- is_binary(peer) and Regex.match?(~r/\A[A-Za-z0-9_-]{43}\z/, peer),
+         {:ok, request} <- parse(Map.delete(params, "peer")) do
+      case request do
+        {:finish, cap, upload, version, total} ->
+          {:ok, {:finish, cap, upload, version, total, peer}}
+
+        {_, _, _, _, _, nil} ->
+          {:ok, put_elem(request, 5, peer)}
+      end
+    else
+      false -> {:error, :invalid_input}
+      error -> error
+    end
+  end
+
+  defp parse(%{"peer" => _}), do: {:error, :invalid_input}
+
+  defp parse(%{"op" => "open", "cap" => cap}) when is_binary(cap), do: {:ok, {:open, cap}}
+  defp parse(%{"op" => "check", "cap" => cap}) when is_binary(cap), do: {:ok, {:check, cap}}
+  defp parse(%{"op" => "opened", "cap" => cap}) when is_binary(cap), do: {:ok, {:opened, cap}}
+
+  defp parse(%{"op" => "release", "cap" => cap}) when is_binary(cap) and byte_size(cap) == 43,
+    do: {:ok, {:release, cap}}
+
+  defp parse(%{"op" => "info", "cap" => cap}) when is_binary(cap), do: {:ok, {:info, cap}}
+
+  defp parse(%{"op" => "read", "cap" => cap, "offset" => offset})
+       when is_binary(cap) and is_integer(offset) and offset >= 0,
+       do: {:ok, {:read, cap, offset}}
+
+  defp parse(%{"op" => "save", "cap" => cap, "expected" => version, "data" => data})
+       when is_binary(cap) and is_integer(version) and is_binary(data) do
+    with {:ok, bytes} <- block(data, 0), do: {:ok, {:save, cap, version, bytes}}
+  end
+
+  # The copy keeps a stored request from holding on to its whole frame.
+  defp parse(%{"op" => "recovery_begin", "request_id" => request} = params) do
+    upload = Map.get(params, "original_upload")
+    rest = Map.drop(params, ["request_id", "original_upload"])
+
+    with true <- is_binary(request) and Regex.match?(~r/\A[0-9a-f]{64}\z/, request),
+         true <- not is_map_key(params, "original_upload") or D.Input.node_id?(upload),
+         {:ok, {op, cap, version, total, nil, nil}} <- parse(rest) do
+      request = %{id: :binary.copy(request), upload: upload && :binary.copy(upload)}
+      {:ok, {op, cap, version, total, request, nil}}
+    else
+      _ -> {:error, :invalid_input}
+    end
+  end
+
+  # Only a request leaves the receipt and marker that refuse a named upload.
+  defp parse(%{"op" => "recovery_begin", "original_upload" => _}), do: {:error, :invalid_input}
+
+  # The name becomes part of a new file name. Only a plain stored name of an
+  # editable type is accepted, never a path or a name that Drive would change.
+  defp parse(
+         %{
+           "op" => "restart_begin",
+           "cap" => cap,
+           "expected" => version,
+           "original_name" => name,
+           "total" => total,
+           "request_id" => request
+         } = params
+       )
+       when is_binary(cap) and version in 1..2_147_483_647 and is_integer(total) and total > 0 and
+              is_binary(request) do
+    upload = Map.get(params, "original_upload")
+
+    with true <- Regex.match?(~r/\A[0-9a-f]{64}\z/, request),
+         true <- not is_map_key(params, "original_upload") or D.Input.node_id?(upload),
+         {:ok, ^name} <- D.Input.name(name),
+         :edit <- mode(name) do
+      original = %{
+        request: :binary.copy(request),
+        name: :binary.copy(name),
+        upload: upload && :binary.copy(upload)
+      }
+
+      {:ok, {:restart_begin, cap, version, total, original, nil}}
+    else
+      _ -> {:error, :invalid_input}
+    end
+  end
+
+  defp parse(%{"op" => op, "cap" => cap, "expected" => version, "total" => total})
+       when op in ["begin", "recovery_begin"] and is_binary(cap) and is_integer(version) and
+              is_integer(total) and total > 0 do
+    if op == "begin",
+      do: {:ok, {:begin, cap, version, total}},
+      else: {:ok, {:recovery_begin, cap, version, total, nil, nil}}
+  end
+
+  defp parse(%{"op" => "outcome", "cap" => cap, "upload" => upload, "expected" => version})
+       when is_binary(cap) and is_binary(upload) and version in 1..2_147_483_646 do
+    if D.Input.node_id?(upload),
+      do: {:ok, {:outcome, cap, upload, version}},
+      else: {:error, :invalid_input}
+  end
+
+  defp parse(%{
+         "op" => op,
+         "cap" => cap,
+         "upload" => upload,
+         "offset" => offset,
+         "data" => data
+       })
+       when op in ["chunk", "recovery_chunk"] and is_binary(cap) and is_binary(upload) and
+              is_integer(offset) and offset >= 0 and is_binary(data) and data != "" do
+    with {:ok, bytes} <- block(data, offset) do
+      if op == "chunk",
+        do: {:ok, {:chunk, cap, upload, offset, bytes}},
+        else: {:ok, {:recovery_chunk, cap, upload, offset, bytes, nil}}
+    end
+  end
+
+  defp parse(%{
+         "op" => "recovery_finish",
+         "cap" => cap,
+         "upload" => upload,
+         "expected" => version,
+         "total" => total
+       })
+       when is_binary(cap) and is_binary(upload) and is_integer(version) and is_integer(total),
+       do: {:ok, {:recovery_finish, cap, upload, version, total, nil}}
+
+  defp parse(%{
+         "op" => op,
+         "cap" => cap,
+         "upload" => upload,
+         "expected" => version,
+         "total" => total
+       })
+       when op in ["finish", "abandon"] and is_binary(cap) and is_binary(upload) and
+              is_integer(version) and is_integer(total),
+       do: {:ok, {String.to_existing_atom(op), cap, upload, version, total}}
+
+  defp parse(_), do: {:error, :invalid_input}
+
+  # Only the start of a file carries the ZIP signature.
+  defp block(data, offset) do
+    case Base.decode64(data) do
+      {:ok, bytes} when byte_size(bytes) > @limit -> {:error, :too_large}
+      {:ok, <<"PK", 3, 4, _::binary>> = bytes} -> {:ok, bytes}
+      {:ok, bytes} when offset > 0 -> {:ok, bytes}
+      {:ok, _} -> {:error, :unsupported}
+      :error -> {:error, :invalid_input}
+    end
+  end
+
+  defp encode({:ok, data}), do: Jason.encode!(Map.put(data, :ok, true))
+
+  defp encode({:error, reason}) do
+    reason = if reason in @errors, do: reason, else: :unavailable
+    Jason.encode!(%{ok: false, error: reason})
+  end
+end

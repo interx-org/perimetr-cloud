@@ -1,0 +1,5 @@
+ExUnit.start()
+Code.require_file("support/base.exs", __DIR__)
+Code.require_file("support/data_plane.exs", __DIR__)
+Code.require_file("support/scenarios.exs", __DIR__)
+Code.require_file("support/memory.exs", __DIR__)
