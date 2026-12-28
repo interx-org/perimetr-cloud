@@ -149,4 +149,33 @@ defmodule PerimetrDrive.PostgresBoundaryTest do
     assert unlock =~ "DELETE FROM perimetr_drive.locks"
     refute_received {_, _}
   end
+
+  defmodule Broken do
+    def lock(_, _), do: raise(Process.get(:failure))
+    def transaction(_, fun), do: fun.(nil)
+  end
+
+  test "only a lack of space is told apart from other failures of the database" do
+    DriveQA.Base.start(:repo, "space")
+    d = %{Drive.new(:repo, DriveQA.Base) | store: Broken}
+
+    for row <- [
+          {:disk_full, "could not extend file", :no_space},
+          {:internal_error, "could not extend file: Disk quota exceeded", :no_space},
+          {:io_error, "could not read block", :unavailable},
+          # PostgreSQL died, perhaps during the commit: the result is unknown.
+          {:disk_full, "could not write to file pg_wal/x", :unavailable, "PANIC"},
+          {:internal_error, "something else", :unavailable}
+        ] do
+      {code, text, reason, severity} =
+        if tuple_size(row) == 4, do: row, else: Tuple.insert_at(row, 3, "ERROR")
+
+      postgres = %{code: code, message: text, severity: severity}
+      Process.put(:failure, %DriveQA.Failure{postgres: postgres})
+      assert {:error, ^reason} = Drive.create_folder(d, "qa-one", nil, "x")
+    end
+
+    Process.put(:failure, "no database")
+    assert {:error, :unavailable} = Drive.create_folder(d, "qa-one", nil, "x")
+  end
 end

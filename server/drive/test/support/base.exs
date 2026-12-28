@@ -1,3 +1,8 @@
+# The shape of a Postgrex error, which this application does not depend on.
+defmodule DriveQA.Failure do
+  defexception [:postgres, message: "failed"]
+end
+
 defmodule DriveQA.Base do
   @behaviour PerimetrDrive.Base
   @provider Code.eval_file("../fixtures/provider.exs", __DIR__) |> elem(0)

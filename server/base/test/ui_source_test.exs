@@ -9,7 +9,7 @@ defmodule PerimetrBase.UISourceTest do
     refute ru =~ ~r/[<>]/
 
     for name <-
-          ~w(html drive_web management_live catalog_fields catalog position organization personnel router) do
+          ~w(html drive_web drive_files management_live catalog_fields catalog position organization personnel router) do
       source = File.read!("lib/perimetr_base/#{name}.ex")
       refute source =~ ~r/\p{Cyrillic}/u, name
 

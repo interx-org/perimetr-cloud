@@ -1,0 +1,80 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><title>Периметр Облако · ONLYOFFICE</title><style nonce="@@nonce@@">body{margin:0;display:grid;grid-template-rows:40px 1fr;height:100dvh;font:14px system-ui;background:#f4f6f7}header{background:#123d3b;color:white;display:flex;align-items:center;padding:0 18px;gap:24px}a{color:white}#state{margin-left:auto;text-align:end;line-height:1.2}main{min-height:0}iframe{border:none;display:block}#closing{position:fixed;inset:40px 0 0;background:#f4f6f7d9;display:grid;place-items:center;font-size:18px}#closing[hidden]{display:none}#convert{font:inherit;padding:4px 12px;border:0;border-radius:6px;background:white;color:#123d3b;cursor:pointer;white-space:nowrap}#convert:disabled{opacity:.6}#convert[hidden]{display:none}header:has(#convert:not([hidden]))>:not(#state){white-space:nowrap}@media(max-width:1000px){header:has(#convert:not([hidden]))>span:not(#state){display:none}}</style><header><b>◩ Периметр Облако</b><a id="back" href="@@home@@/drive">← Диск</a><span>ONLYOFFICE Docs Community</span><span id="state">Открываем…</span><button type="button" id="convert" hidden></button></header><main><div id="live"></div></main><div id="closing" tabindex="-1" hidden>Сохраняем документ…</div><script src="/web-apps/apps/api/documents/api.js"></script><script nonce="@@nonce@@">const config=@@config@@,handover=@@handover@@;const statusEl=document.querySelector('#state');
+// Why this file is only read here, or how it was made. The editor needs no such field.
+let note,pdf,view,editor,unreadable,locked;
+// 'modified': the editor holds changes that the engine has not confirmed. It clears
+// this only after the engine's answer, so the gateway has seen the change by then.
+let modified=false,since=0,edited=false,server='live',saveError=false;
+function api(){const w=document.querySelector('iframe').contentWindow;return w.editor||w.Asc.editor}
+// A field of a PDF form is handed over only when the person leaves it, or here with
+// `leave`, which takes the cursor out of it.
+function handOver(leave=false){try{api().asc_Save(!leave)}catch(_){}}
+// Text in a table cell that is still being edited raises no event, but this knows it.
+function open(){try{return held.length>0||!view&&!!api().isDocumentModified?.()}catch(_){return false}}
+// While the engine fetches the font of a PDF field it drops the keys, and it refuses the
+// first letter in a new field. So the font comes first and a refused letter waits here.
+const held=[];
+function keepLetters(){try{const a=api(),enter=a.asc_enterText,names=new Set(['asc_enterText']);let end=0;
+// The engine calls this function by a shortened name that changes with its version.
+for(let o=a;o;o=Object.getPrototypeOf(o))for(const k of Object.getOwnPropertyNames(o))if(Object.getOwnPropertyDescriptor(o,k).value===enter)names.add(k);
+const flush=()=>{while(held.length){if(enter.apply(a,held[0])===false){if(performance.now()>end)held.length=0;else setTimeout(flush,20);return}held.shift()}};
+const put=(...x)=>{if(held.length){held.push(x);return true}const done=enter.apply(a,x);if(done!==false)return done;held.push(x);end=performance.now()+2500;setTimeout(flush,20);return true};
+for(const k of names)a[k]=put;
+// Letters that wait must not land in another field or behind a later key.
+const leave=()=>{if(held.length){flush();held.length=0}},w=document.querySelector('iframe').contentWindow;
+w.addEventListener('mousedown',leave,true);w.addEventListener('keydown',e=>{if(e.key.length>1&&!['Shift','Control','Alt','AltGraph','Meta','CapsLock','Process','Dead','Unidentified'].includes(e.key))leave()},true);
+a.asc_loadFontsFromServer(['Open Sans'])}catch(_){}}
+let cell=false;
+function show(){if(statusEl.dataset.notice||saveError)return;
+if(modified||cell)statusEl.textContent='Идёт редактирование…';
+else if(server==='saved')statusEl.textContent='Сохранено на Диске';
+else if(server==='saving'||edited)statusEl.textContent='Сохраняем…';
+else statusEl.textContent=note||'Документ открыт';
+const why=!!note&&statusEl.textContent===note;statusEl.dir=why?'auto':'';statusEl.style.color=why?'#ffdf95':''}
+// The cursor leaves a field only in a pause, so that no key gets lost.
+let typed=0;
+const events={onAppReady:()=>{document.querySelector('iframe').contentWindow.addEventListener('keydown',()=>{typed=performance.now()},true);document.body.dataset.app=Math.round(performance.now());
+// The question for the password must not wait behind the cover of a desktop client.
+if(locked)document.body.dataset.ready='yes'},onDocumentReady:()=>{document.body.dataset.doc=Math.round(performance.now());if(pdf&&!view)keepLetters();show();document.body.dataset.ready='yes'},onError:e=>{saveError=true;if(!statusEl.dataset.notice)statusEl.textContent=unreadable&&!document.body.dataset.doc?unreadable:'Ошибка редактора: '+e.data.errorCode;convertEl.hidden=true;document.body.dataset.error=e.data.errorCode},onDocumentStateChange:e=>{if(view)return;const now=!!e.data;if(now&&!modified)since=performance.now();modified=now;if(now)edited=true;else soon();server=server==='saved'?'saving':server;show()}};
+function launch(config){note=config.note;pdf=config.documentType==='pdf';unreadable=config.unreadable;locked=!!config.locked;view=(pdf||!!unreadable)&&config.editorConfig.mode==='view';const offer=config.convert;for(const name of ['note','convert','unreadable','locked'])delete config[name];
+convertEl.hidden=!offer;if(offer)convertEl.textContent=offer.label;texts=offer;
+editor=new DocsAPI.DocEditor('live',{...config,events})}
+// A file of an old format is only shown. The button makes one of the new format, or
+// takes the one that exists, and goes on with it in this window.
+let texts,agreed='',turn=0;const convertEl=document.querySelector('#convert');
+convertEl.addEventListener('click',async()=>{convertEl.disabled=true;note=texts.working;show();let answer={};
+try{const r=await fetch('/session-convert',{method:'POST',cache:'no-store',body:agreed});answer=await r.json()}catch(_){}
+convertEl.disabled=false;
+if(answer.config){turn++;editor.destroyEditor();for(const name of ['ready','app','doc','error'])delete document.body.dataset[name];
+saveError=denied=false;server='live';delete statusEl.dataset.notice;launch(answer.config);show();clearTimeout(timer);timer=setTimeout(checkState,5000);return}
+note=answer.note||texts.failed;if(answer.macros)agreed='macros';if(answer.label)convertEl.textContent=answer.label;show()});
+launch(config);
+setInterval(()=>{const now=open(),t=performance.now();if(now!==cell){cell=now;if(pdf&&!modified)since=t;show()}if((modified||pdf&&cell)&&t-since>=handover){const leave=pdf&&t-typed>=3000;if(modified||leave){since=t;handOver(leave)}}},500);
+// The engine needs a moment to take over a field that is still being filled in, so the
+// browser asks first. Who stays finds it saved.
+if(pdf)addEventListener('beforeunload',e=>{if(!denied&&(modified||open())){handOver(true);e.preventDefault()}});
+const warnings={stopped:'Редактор остановился. Последние правки могли не сохраниться. Скопируйте их до закрытия страницы и проверьте Диск.',full:'Нет места для сохранения. Не закрывайте документ. Освободите место и повторите сохранение.',await_peer:'Для восстановления нужен второй автор. Откройте документ вместе.',denied:'Сеанс закрыт. Последние правки могли не сохраниться. Проверьте Диск.',pending:'Диск не подтвердил сохранение. Не закрывайте документ.',conflict:'Файл изменён вне редактора. Проверьте копию на Диске.',copy:'Правки сохранены в отдельной копии на Диске.',handoff:'Соавтор вышел. Проверяем сохранение…',retry:'Сохранение при выходе соавтора не подтверждено. Проверьте версию на Диске.'};
+let timer=0,denied=false,changes=0;
+async function ask(save){let code='pending';const at=turn;const before=modified||open(),mark=changes;try{const r=await fetch(save?'/session-save':'/session-state',{method:save?'POST':'GET',cache:'no-store',signal:AbortSignal.timeout(8000)});if(r.ok)code=await r.text()}catch(_){}
+// The answer belongs to the document before.
+if(at!==turn)return'saving';
+if(warnings[code]){statusEl.style.color='#ffdf95';statusEl.textContent=warnings[code];statusEl.dataset.notice=code}
+else if(statusEl.dataset.notice){delete statusEl.dataset.notice;statusEl.style.color=''}
+// An answer to a question asked before the last change says nothing about it.
+const current=!before&&!modified&&!open()&&mark===changes;if(current)server=code;denied=code==='denied';show();return current?code:'saving'}
+async function checkState(){clearTimeout(timer);const code=await ask(false);clearTimeout(timer);if(!denied)timer=setTimeout(checkState,code==='saving'?1000:5000)}
+function soon(){changes++;clearTimeout(timer);timer=setTimeout(checkState,1000)}
+timer=setTimeout(checkState,5000);
+// True only when the Drive has confirmed everything typed here.
+async function saveAll(limit){const end=performance.now()+limit;
+while(performance.now()<end&&!denied){if(held.length);else if(modified||open()){edited=true;try{api().asc_closeCellEditor?.()}catch(_){}handOver(pdf)}else{const code=await ask(true);if(code==='saved'||!edited&&(code==='live'||code==='copy'))return true}
+await new Promise(done=>setTimeout(done,150))}return false}
+// For the windows of the desktop clients. They read the result from the data attribute.
+let closing=0,bye=null;
+window.perimetrClose=async limit=>{const turn=++closing,cover=document.querySelector('#closing');cover.hidden=false;cover.focus();document.body.dataset.close='wait';
+const ok=document.body.dataset.ready!=='yes'||await saveAll(limit);
+// Lets the document be opened again at once. Without an answer it only takes longer.
+if(ok&&turn===closing)await(bye=fetch('/session-close',{method:'POST',signal:AbortSignal.timeout(2000)}).catch(()=>{}));
+if(turn===closing)document.body.dataset.close=ok?'saved':'unsaved'};
+// A window that stays takes the goodbye back.
+window.perimetrStay=()=>{closing++;document.querySelector('#closing').hidden=true;delete document.body.dataset.close;if(bye)bye.then(()=>ask(true));bye=null};
+document.querySelector('#back').addEventListener('click',async e=>{if(!edited)return;e.preventDefault();const link=e.currentTarget.href;await perimetrClose(15000);if(document.body.dataset.close==='saved'||confirm('Диск не подтвердил последние правки. Закрыть документ и потерять их?'))location.assign(link);else perimetrStay()});</script></html>

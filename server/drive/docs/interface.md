@@ -77,8 +77,9 @@ handle and opaque session first.
   `{:ok,node}`. `:get` returns `{:ok,%{node: node, bytes: data}}`.
   `:properties` and `:children` return a list inside `{:ok,list}` with
   the target first, plus direct children for the latter, enriched with
-  `size`, `modified` (Unix seconds) and `locked`. DAV enumerates pages of
-  50 with a hard ceiling of 2000 children. `:delete` returns `:ok`, hiding
+  `size`, `modified` (Unix seconds) and `locked`. The store is read in pages
+  of 50. The list is always complete, never cut, because a client would take a
+  missing entry for a deleted one. `:delete` returns `:ok`, hiding
   the item while retaining immutable history. A nonempty folder requires
   a covering lock token. The mount root cannot be moved or removed through
   DAV. See the conditional MOVE rules below.
@@ -93,8 +94,33 @@ handle and opaque session first.
   A wildcard or `:none` alone fails with `:precondition`. A covering lock
   still requires its token even with a current tag (`:locked`), and a stale
   tag still fails with `:precondition` even with a valid token.
-  Additional failures include `:precondition`, `:locked`, `:missing_parent`
-  and `:too_many`. Re-read after conflicts and ambiguous transport failures.
+  Additional failures include `:precondition`, `:locked`, `:missing_parent`,
+  `:too_many` and `:no_space`. Re-read after conflicts and ambiguous transport failures.
+
+## Full folders and a full disk
+
+A folder takes at most `max_children()`, 2000, entries. The entry is counted in
+the transaction that adds it, under the lock of the workspace, so writers cannot
+pass the limit together. Upload, `:mkdir`, `:put`, `:lock` on an absent name,
+`:move` from another folder, `undelete` and `publish` answer `:too_many`.
+`begin_upload` answers it before any byte is sent. The roots of a workspace are in
+no folder and are not counted. New versions, renames inside the folder and
+replacement of an existing file always work. A folder that already has more
+entries opens as usual and takes new ones again below the limit.
+
+`{:beside,file}` never fails because of one full folder. The copy goes to the
+nearest folder above that has room. All of them have the same root and the same
+rights. `:too_many` is left only if all of them up to the root are full.
+
+`:no_space` means that the disk or a quota is full and nothing new was stored.
+The optional field `space` of the handle is a function of one argument, the number
+of new bytes, that answers whether they still fit. It is asked for new content
+only, so reading, moving, the bin and the publication of stored blocks go on. The
+parent should keep a reserve, because PostgreSQL stops when its log finds no
+space. `no_space?(error)` recognizes the same reason in an error of the database.
+
+`abandon(d,s,target,total,id)` drops a staged upload of DAV or of a version. DAV
+calls it after every failed transfer, because it never resumes one.
 
 ## Stage 1 file transfers and recovery
 

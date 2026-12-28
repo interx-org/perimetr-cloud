@@ -4,6 +4,7 @@ defmodule PerimetrBase.Router do
 
   alias PerimetrBase.{
     Accounts,
+    Computers,
     DB,
     Endpoint,
     Gate,
@@ -54,6 +55,9 @@ defmodule PerimetrBase.Router do
       match?(["dav" | _], conn.path_info) or String.starts_with?(conn.request_path, "/dav/") ->
         if runtime.drive, do: PerimetrBase.DAV.call(conn), else: error(conn, 404)
 
+      match?(["app" | _], conn.path_info) ->
+        if runtime.drive, do: PerimetrBase.AppWeb.call(conn), else: error(conn, 404)
+
       conn.method == "GET" and conn.request_path == "/health" ->
         conn |> put_resp_content_type("text/plain") |> send_resp(200, "ok")
 
@@ -89,7 +93,7 @@ defmodule PerimetrBase.Router do
     conn = conn |> put_session("csrf", csrf) |> put_private(:ui, {nonce, csrf})
     request(conn, nonce, csrf)
   rescue
-    _ -> error(conn, 503)
+    problem -> error(conn, failed(problem))
   catch
     :exit, _ -> error(conn, 503)
   end
@@ -100,11 +104,13 @@ defmodule PerimetrBase.Router do
         conn = fetch_query_params(conn)
         process(conn, conn.query_params, nonce, csrf)
 
-      "POST" when conn.path_info == ["drive", "chunk"] ->
+      "POST" when conn.path_info in [["drive", "chunk"], ["drive", "content"]] ->
         with true <- Gate.drive?(),
              [token] <- get_req_header(conn, "x-csrf-token"),
              true <- Plug.Crypto.secure_compare(token, csrf) do
-          PerimetrBase.DriveWeb.chunk(conn)
+          if conn.path_info == ["drive", "chunk"],
+            do: PerimetrBase.DriveWeb.chunk(conn),
+            else: PerimetrBase.DriveFiles.save(conn)
         else
           _ -> error(conn, 403)
         end
@@ -140,12 +146,14 @@ defmodule PerimetrBase.Router do
     ] ->
       error(conn, 400)
 
-    _ ->
-      error(conn, 503)
+    problem ->
+      error(conn, failed(problem))
   catch
     :throw, {:upload, status} -> error(conn, status)
     :exit, _ -> error(conn, 503)
   end
+
+  defp failed(problem), do: if(PerimetrDrive.no_space?(problem), do: 507, else: 503)
 
   # This POST goes through the same signed session and CSRF check as other
   # forms, but never updates an account or organization.
@@ -377,6 +385,7 @@ defmodule PerimetrBase.Router do
   defp page(db, _, nil, _, _), do: DB.reject(db, :anonymous)
   defp page(db, _, user, [], p), do: {:directory, Office.directory(db, user, p)}
   defp page(_, _, _, ["password"], _), do: {:password, nil}
+  defp page(db, _, user, ["computers"], _), do: {:computers, Computers.list(db, user)}
 
   # ManagementLive reauthorizes and loads the private editor in its own transaction.
   defp page(_, _, %{"role" => "owner"}, ["manage"], _), do: {:manage, nil}
@@ -400,10 +409,12 @@ defmodule PerimetrBase.Router do
   defp submit(db, _, nil, _, _, _), do: DB.reject(db, :forbidden)
   defp submit(db, "active", user, ["logout"], _, sid), do: Accounts.logout(db, user, sid)
   defp submit(db, "active", user, ["password"], p, _), do: Accounts.personal(db, user, p)
+  defp submit(db, "active", user, ["computers", id], _, _), do: Computers.revoke!(db, user, id)
   defp submit(db, "active", %{"role" => "owner"}, path, p, _), do: Office.save(db, path, p)
   defp submit(db, _, _, _, _, _), do: DB.reject(db, :forbidden)
 
   defp retry_path(["password"]), do: "/password"
+  defp retry_path(["computers" | _]), do: "/computers"
   defp retry_path(["employees"]), do: "/employees/new"
 
   defp retry_path(["employees", id | _]) do
@@ -445,6 +456,7 @@ defmodule PerimetrBase.Router do
         413 -> "error.too_large"
         429 -> "error.throttle"
         503 -> "error.unavailable"
+        507 -> "drive.no_space"
         _ -> "error.invalid"
       end
 

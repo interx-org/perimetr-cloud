@@ -140,7 +140,8 @@ defmodule PerimetrBase.RuntimeConfig do
         port: p,
         certfile: cert,
         keyfile: key,
-        cipher_suite: :strong,
+        # TLS 1.2 with forward secrecy too, which `:strong` leaves without a cipher.
+        cipher_suite: :compatible,
         # Require a single explicit Host header, not HTTP/2 :authority.
         http_2_options: [enabled: false],
         http_options: [log_protocol_errors: false],

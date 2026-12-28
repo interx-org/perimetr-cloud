@@ -72,6 +72,24 @@ defmodule PerimetrDrive.Postgres do
     end
   end
 
+  # Every root this account may see, one more than the most that a list shows.
+  def roots(query, p) do
+    query.(
+      """
+      SELECT n.id,n.name,n.owner_id,floor(extract(epoch FROM n.modified))::bigint
+      FROM perimetr_drive.nodes n LEFT JOIN perimetr_drive.grants g
+        ON g.workspace_id=n.workspace_id AND g.root_id=n.id AND g.account_id=$2
+      WHERE n.workspace_id=$1 AND n.parent_id IS NULL AND NOT n.removed
+        AND (n.owner_id=$2 OR g.access_level IN ('read','write'))
+      ORDER BY n.id LIMIT 2001
+      """,
+      [p.workspace_id, p.account_id]
+    ).rows
+    |> Enum.map(fn [id, name, owner, modified] ->
+      %{id: id, name: name, owner_id: owner, modified: modified}
+    end)
+  end
+
   def child(query, p, parent, name) do
     sql = @visible <> " AND n.parent_id=$3 AND n.name_key=$4"
 
@@ -79,6 +97,20 @@ defmodule PerimetrDrive.Postgres do
       [row] -> elem(decode(row), 0)
       [] -> nil
     end
+  end
+
+  # Entries of a folder, counted up to a limit. Those in the recycle bin do not count.
+  def count(q, p, folder, limit) do
+    %{rows: [[count]]} =
+      q.(
+        """
+        SELECT count(*) FROM (SELECT 1 FROM perimetr_drive.nodes
+          WHERE workspace_id=$1 AND parent_id=$2 AND NOT removed LIMIT $3) entries
+        """,
+        [p.workspace_id, folder, limit]
+      )
+
+    count
   end
 
   def metadata(query, p, [parent | _] = nodes) do

@@ -9,6 +9,7 @@ defmodule PerimetrBase.DB do
   def positions_schema!(conn), do: schema!(conn) <> "_positions"
   def personnel_schema!(conn), do: schema!(conn) <> "_personnel"
   def structure_schema!(conn), do: schema!(conn) <> "_structure"
+  def computers_schema!(conn), do: schema!(conn) <> "_computers"
 
   def schema!(conn) do
     %{

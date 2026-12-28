@@ -41,22 +41,6 @@ defmodule PerimetrBase.DataFiles do
     end
   end
 
-  def port_path(dir), do: Path.join(dir, "docs.port")
-
-  # Rename into place, so a reader finds either no file or a complete port.
-  def publish_port!(dir, port) do
-    clear_port!(dir)
-    temp = port_path(dir) <> ".tmp"
-    File.write!(temp, "#{port}\n", [:exclusive])
-    File.chmod!(temp, 0o600)
-    File.rename!(temp, port_path(dir))
-  end
-
-  def clear_port!(dir) do
-    for path <- [port_path(dir), port_path(dir) <> ".tmp"], regular_file(path), do: File.rm!(path)
-    :ok
-  end
-
   defp private_code?(dir, mode) do
     case :os.type() do
       {:unix, _} -> Bitwise.band(mode, 0o7777) == 0o600

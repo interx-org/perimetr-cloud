@@ -1,6 +1,6 @@
 defmodule PerimetrBase.Accounts do
   @moduledoc false
-  alias PerimetrBase.{DB, Gate, Input, Password, Storage}
+  alias PerimetrBase.{Computers, DB, Gate, Input, Password, Storage}
 
   def current(_conn, nil), do: nil
 
@@ -54,7 +54,8 @@ defmodule PerimetrBase.Accounts do
     {:unlocked, path, digest}
   end
 
-  def login(conn, params) do
+  # The active person with this login and password.
+  def verify!(conn, params) do
     login = Input.login(conn, params)
     password = Input.password(conn, params)
     row = DB.one(conn, "SELECT * FROM users WHERE active = 1 AND login = $1", [login])
@@ -65,6 +66,11 @@ defmodule PerimetrBase.Accounts do
     end
 
     unless Password.matches?(password, row["password_hash"]), do: DB.reject(conn, :credentials)
+    row
+  end
+
+  def login(conn, params) do
+    row = verify!(conn, params)
     sid = Password.token()
     now = System.system_time(:second)
     DB.run(conn, "DELETE FROM sessions WHERE expires <= $1", [now])
@@ -104,6 +110,7 @@ defmodule PerimetrBase.Accounts do
       ])
 
     PerimetrBase.Drive.password_reset!(conn, id)
+    Computers.revoke_all(conn, id)
     revoke(conn, id)
   end
 

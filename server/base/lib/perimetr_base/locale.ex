@@ -111,9 +111,19 @@ defmodule PerimetrBase.Locale do
   def destination("/drive", params),
     do: with_params("/drive", params, [{"folder", @node}, {"after", @node}])
 
+  def destination("/drive/open", %{"id" => id}) when is_binary(id) do
+    if Regex.match?(@node, id), do: "/drive/open?id=" <> id, else: "/drive"
+  end
+
   def destination("/drive/history", %{"id" => id} = params) when is_binary(id) do
     if Regex.match?(@node, id),
-      do: with_params("/drive/history?id=" <> id, params, [{"after", ~r/\A[0-9]{1,10}\z/}], "&"),
+      do:
+        with_params(
+          "/drive/history?id=" <> id,
+          params,
+          [{"after", ~r/\A[0-9]{1,10}\z/}, {"all", ~r/\A1\z/}],
+          "&"
+        ),
       else: "/drive"
   end
 

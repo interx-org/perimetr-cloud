@@ -5,9 +5,11 @@ defmodule PerimetrDrive do
   """
   alias PerimetrDrive.Input
   @enforce_keys [:repo, :base]
-  defstruct [:repo, :base, :tx, :copy_clock, store: PerimetrDrive.Postgres]
+  # `space`, if set, says whether so many new bytes still fit on the disk.
+  defstruct [:repo, :base, :tx, :copy_clock, :space, store: PerimetrDrive.Postgres]
 
   @max_version 2_147_483_647
+  @max_children 2000
   @invalid {:error, :invalid_input}
   @denied {:error, :unauthorized}
 
@@ -35,12 +37,21 @@ defmodule PerimetrDrive do
   end
 
   defp insert(d, p, parent, name, link, bytes) do
-    with :ok <- writable(d, p, parent, nil) do
-      insert_unlocked(d, p, parent, name, link, bytes)
-    end
+    with :ok <- writable(d, p, parent, nil), do: add(d, p, parent, name, link, bytes)
   end
 
+  # A new entry with new content. A publication stored its content before.
+  defp add(d, p, parent, name, link, bytes) do
+    with :ok <- space(d, byte_size(bytes || "")),
+         do: insert_unlocked(d, p, parent, name, link, bytes)
+  end
+
+  # Every new entry passes here or through relocate/5 or undelete/3.
   defp insert_unlocked(d, p, parent, name, link, bytes) do
+    with :ok <- room(d, p, parent), do: insert_node(d, p, parent, name, link, bytes)
+  end
+
+  defp insert_node(d, p, parent, name, link, bytes) do
     id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
 
     node = %{
@@ -59,6 +70,24 @@ defmodule PerimetrDrive do
     end
   end
 
+  # Asked in the transaction that adds the entry, under the exclusive lock of the
+  # workspace, so two writers cannot take the same last place. A new version of a
+  # file and a new name in the same folder add nothing. Roots are in no folder.
+  defp room(_, _, nil), do: :ok
+
+  defp room(d, p, folder) do
+    if d.store.count(d.tx, p, folder.id, @max_children) < @max_children,
+      do: :ok,
+      else: {:error, :too_many}
+  end
+
+  # PostgreSQL stops completely when its log finds no space, and then nothing can
+  # be read either. So new data is refused while some space is left.
+  defp space(%{space: enough?}, bytes) when is_function(enough?, 1),
+    do: if(enough?.(bytes), do: :ok, else: {:error, :no_space})
+
+  defp space(_, _), do: :ok
+
   def upload_version(d, session, file, expected, bytes) do
     change(d, session, file, expected, fn _d, _p, _node ->
       with :ok <- Input.bytes(bytes), do: {:ok, bytes}
@@ -75,7 +104,8 @@ defmodule PerimetrDrive do
            {:ok, node} <- access(d, p, file, :file, :write),
            :ok <- writable(d, p, node, nil),
            :ok <- check_head(node, expected),
-           {:ok, bytes} <- source.(d, p, node) do
+           {:ok, bytes} <- source.(d, p, node),
+           :ok <- space(d, if(is_binary(bytes), do: byte_size(bytes), else: 0)) do
         append(d, p, node, bytes)
       end
     end)
@@ -118,10 +148,10 @@ defmodule PerimetrDrive do
   end
 
   @block 1_048_576
-  @max_children 2000
   @max_size 1_099_511_627_776
   def block_size, do: @block
   def max_size, do: @max_size
+  def max_children, do: @max_children
 
   def open_file(d, s, file, which \\ :latest) do
     read(d, s, fn d, p ->
@@ -179,6 +209,14 @@ defmodule PerimetrDrive do
   def begin_upload(d, s, target, total, mode \\ :resume) do
     root = scope(target)
 
+    with {:error, :no_space} = full <- start(d, s, root, target, total, mode) do
+      # Expired transfers of others may be what fills the disk.
+      run(d, s, root, fn d, p -> d.store.cleanup(d.tx, p) end)
+      full
+    end
+  end
+
+  defp start(d, s, root, target, total, mode) do
     run(d, s, root, fn d, p ->
       with :ok <- valid(mode in [:resume, :fresh]),
            :ok <- size_limit(total, root),
@@ -189,14 +227,17 @@ defmodule PerimetrDrive do
         prior =
           if root == nil and mode == :resume, do: d.store.staging(d.tx, p, nil, {:target, key})
 
-        u = prior || new_upload(d, p, root, key, total, anchor(target, dest))
-        {:ok, %{id: u.id, offset: u.offset, digest: Base.encode16(u.digest, case: :lower)}}
+        with :ok <- space(d, (total || 0) - if(prior, do: prior.offset, else: 0)) do
+          u = prior || new_upload(d, p, root, key, total, anchor(target, dest))
+          {:ok, %{id: u.id, offset: u.offset, digest: Base.encode16(u.digest, case: :lower)}}
+        end
       end
     end)
   end
 
   # Every chunk rechecks write access to the anchor.
   defp anchor({:beside, original}, _), do: original.id
+  defp anchor({:beside, original, _}, _), do: original.id
   defp anchor(_, dest), do: elem(dest, 1).id
 
   defp new_upload(d, p, root, key, total, anchor) do
@@ -221,7 +262,8 @@ defmodule PerimetrDrive do
   # A copy follows its original to another folder and takes the next free name
   # there, so only the original pins the transfer.
   defp fingerprint(target, total, dest) do
-    dest = if match?({:beside, _}, target), do: nil, else: dest
+    # The name beside an original is free only until the publication chooses it.
+    dest = if elem(target, 0) == :beside, do: nil, else: dest
     :crypto.hash(:sha256, :erlang.term_to_binary({target, total, dest}, [:deterministic]))
   end
 
@@ -240,6 +282,7 @@ defmodule PerimetrDrive do
                  (u.total == nil or next <= u.total) and
                  (byte_size(bytes) == @block or next == u.total or u.total == nil)
              ),
+           :ok <- space(d, byte_size(bytes)),
            digest = :crypto.hash(:sha256, [u.digest, bytes]),
            :ok <- d.store.stage(d.tx, p, u, bytes, digest) do
         {:ok, next}
@@ -263,6 +306,20 @@ defmodule PerimetrDrive do
         nil -> {:error, :not_found}
         false -> {:error, :conflict}
         err -> err
+      end
+    end)
+  end
+
+  # WebDAV never resumes. A failed transfer would only take space until it expires.
+  # The destination may have changed since, but the blocks belong to this device.
+  def abandon(d, s, {:dav, root, _, _}, _, id) do
+    run(d, s, root, fn d, p ->
+      with :ok <- valid(Input.node_id?(id)),
+           %{} = u <- d.store.staging(d.tx, p, root, {:id, id}) do
+        d.store.discard(d.tx, p, u)
+      else
+        nil -> {:error, :not_found}
+        error -> error
       end
     end)
   end
@@ -311,7 +368,8 @@ defmodule PerimetrDrive do
     with {:ok, name} <- Input.name(raw),
          {:ok, folder} <- access(d, p, parent, :folder, :write),
          :ok <- writable(d, p, folder, nil),
-         nil <- d.store.child(d.tx, p, parent, name) do
+         nil <- d.store.child(d.tx, p, parent, name),
+         :ok <- room(d, p, folder) do
       {:ok, {:create, folder, name}}
     else
       %{} -> {:error, :already_exists}
@@ -336,7 +394,7 @@ defmodule PerimetrDrive do
          :ok <- writable(d, p, n || parent, c[:token]) do
       case n do
         nil ->
-          {:ok, {:create, parent, name}}
+          with :ok <- room(d, p, parent), do: {:ok, {:create, parent, name}}
 
         %{kind: :file} ->
           with :ok <- file_condition(n, c),
@@ -355,11 +413,14 @@ defmodule PerimetrDrive do
   # A new sibling for content based on `old`, a node that has since been renamed,
   # moved or replaced by a newer version. The original is only read. Its folder
   # and a free name are resolved afresh by every call, including publication.
+  # A full folder must not cost anyone an edit: the copy then goes to the nearest
+  # folder above that has room. Rights are the same in the whole tree.
   defp destination(d, p, {:beside, %{id: id, name: name} = old}) do
     with {:ok, n} <- access(d, p, id, :file, :write),
          true <- n != old and extension(n.name) == extension(name),
          {:ok, folder} <- access(d, p, n.parent_id, :folder, :write),
          :ok <- writable(d, p, folder, nil),
+         {:ok, folder} <- nearest_room(d, p, folder),
          {:ok, copy} <- copy_name(d, p, folder, name) do
       {:ok, {:create, folder, copy}}
     else
@@ -368,7 +429,43 @@ defmodule PerimetrDrive do
     end
   end
 
+  # A new file of another type, made from exactly this version of the original.
+  defp destination(d, p, {:beside, %{id: id, name: name} = old, ext}) do
+    with :ok <- valid(is_binary(ext) and ext =~ ~r/\A[a-z0-9]{1,8}\z/i),
+         {:ok, n} <- access(d, p, id, :file, :write),
+         true <- n == old and extension(name) != "." <> String.downcase(ext, :ascii),
+         {:ok, folder} <- access(d, p, n.parent_id, :folder, :write),
+         :ok <- writable(d, p, folder, nil),
+         new = Path.rootname(name) <> "." <> ext,
+         {:ok, new} <- free_name(d, p, folder, new) do
+      {:ok, {:create, folder, new}}
+    else
+      false -> {:error, :conflict}
+      error -> error
+    end
+  end
+
   defp destination(_, _, _), do: @invalid
+
+  # A lock on a folder above covers this one too, so it was already checked.
+  defp nearest_room(d, p, folder) do
+    with {:error, :too_many} = full <- room(d, p, folder) do
+      case folder.parent_id && access(d, p, folder.parent_id, :folder, :write) do
+        nil -> full
+        {:ok, above} -> nearest_room(d, p, above)
+        error -> error
+      end
+    else
+      :ok -> {:ok, folder}
+    end
+  end
+
+  defp free_name(d, p, folder, name) do
+    with {:ok, name} <- Input.name(name),
+         nil <- d.store.child(d.tx, p, folder.id, name),
+         do: {:ok, name},
+         else: (_ -> copy_name(d, p, folder, name))
+  end
 
   defp extension(name), do: name |> Path.extname() |> String.downcase(:ascii)
 
@@ -380,13 +477,7 @@ defmodule PerimetrDrive do
     now = if d.copy_clock, do: d.copy_clock.(), else: DateTime.utc_now()
     stamp = Calendar.strftime(now, "%Y-%m-%d_%H-%M-%S")
 
-    author =
-      (p.display_name || "")
-      |> String.normalize(:nfkc)
-      |> String.replace(~r/[^\p{L}\p{M}\p{N}'’.-]+/u, " ")
-      |> String.trim()
-      |> clip(100)
-      |> String.trim()
+    author = Input.person(p.display_name || "")
 
     author = if author == "", do: p.account_id, else: author
 
@@ -394,15 +485,11 @@ defmodule PerimetrDrive do
       serial = if n == 1, do: "", else: "_#{n}"
       suffix = "_#{author}_#{stamp}#{serial}" <> ext
 
-      with {:ok, name} <- Input.name(clip(stem, 255 - byte_size(suffix)) <> suffix) do
+      with {:ok, name} <- Input.name(Input.clip(stem, 255 - byte_size(suffix)) <> suffix) do
         if is_nil(d.store.child(d.tx, p, folder.id, name)), do: {:ok, name}
       end
     end)
   end
-
-  defp clip("", _), do: ""
-  defp clip(text, room) when byte_size(text) <= room, do: text
-  defp clip(text, room), do: text |> String.slice(0..-2//1) |> clip(room)
 
   def trash(d, s, id, expected) do
     run(d, s, fn d, p ->
@@ -439,6 +526,7 @@ defmodule PerimetrDrive do
            %{} = n <- d.store.deleted(d.tx, p, id),
            {:ok, parent} <- parent(d, p, n.parent_id, :write),
            :ok <- writable(d, p, parent, nil),
+           :ok <- room(d, p, parent),
            :ok <- d.store.undelete(d.tx, p, n) do
         {:ok, n}
       else
@@ -558,10 +646,26 @@ defmodule PerimetrDrive do
       @denied
     end
   catch
-    _, _ -> {:error, :unavailable}
+    _, reason -> {:error, if(no_space?(reason), do: :no_space, else: :unavailable)}
   end
 
   defp locked(_, _, _, _, _), do: @denied
+
+  @doc """
+  Whether a failure of the database means that the disk or its quota is full.
+
+  PostgreSQL has no code of its own for a quota. The transaction is rolled back,
+  so nothing new was stored. That is not certain when the server itself stopped.
+  """
+  def no_space?(%{postgres: %{severity: severity}}) when severity in ["PANIC", "FATAL"],
+    do: false
+
+  def no_space?(%{postgres: %{code: :disk_full}}), do: true
+
+  def no_space?(%{postgres: %{message: text}}) when is_binary(text),
+    do: String.contains?(text, "Disk quota exceeded")
+
+  def no_space?(_), do: false
 
   defp principal(d, session) do
     case d.base.current_principal(d.repo, session) do
@@ -730,18 +834,16 @@ defmodule PerimetrDrive do
           {:error, :forbidden}
 
         _ ->
-          with {:ok, children} <- children(d, p, n, action, [], "") do
-            nodes = [n | children]
-            info = d.store.metadata(d.tx, p, nodes)
-            {:ok, Enum.map(nodes, &Map.merge(&1, Map.fetch!(info, &1.id)))}
-          end
+          nodes = [n | if(action == :children, do: children(d, p, n, [], ""), else: [])]
+          info = d.store.metadata(d.tx, p, nodes)
+          {:ok, Enum.map(nodes, &Map.merge(&1, Map.fetch!(info, &1.id)))}
       end
     end
   end
 
   defp perform(d, p, _, parent, name, nil, :mkdir, c) do
     with :ok <- writable(d, p, parent, c[:token]),
-         do: insert_unlocked(d, p, parent, name, nil, nil)
+         do: add(d, p, parent, name, nil, nil)
   end
 
   defp perform(_, _, _, _, _, _, :mkdir, _), do: {:error, :already_exists}
@@ -750,14 +852,15 @@ defmodule PerimetrDrive do
     with :ok <- valid(c[:collection] != true),
          :ok <- Input.bytes(bytes),
          :ok <- writable(d, p, parent, c[:token]),
-         do: insert_unlocked(d, p, parent, name, nil, bytes)
+         do: add(d, p, parent, name, nil, bytes)
   end
 
   defp perform(d, p, _, _, _, %{kind: :file} = n, {:put, bytes}, c) do
     with :ok <- Input.bytes(bytes),
          :ok <- writable(d, p, n, c[:token]),
          :ok <- check_head(n, n.version),
-         :ok <- file_condition(n, c) do
+         :ok <- file_condition(n, c),
+         :ok <- space(d, byte_size(bytes)) do
       append(d, p, n, bytes)
     end
   end
@@ -768,7 +871,7 @@ defmodule PerimetrDrive do
     with :ok <- valid(is_nil(c[:token]) and (node != nil or c[:collection] != true)),
          :ok <- valid(not (c[:depth] == "0" and node != nil and node.kind == :folder)),
          :ok <- writable(d, p, node || parent, nil),
-         {:ok, n} <- if(node, do: {:ok, node}, else: insert_unlocked(d, p, parent, name, nil, "")),
+         {:ok, n} <- if(node, do: {:ok, node}, else: add(d, p, parent, name, nil, "")),
          :ok <- descendants(d, p, n) do
       token = "opaquelocktoken:" <> Base.encode16(:crypto.strong_rand_bytes(24), case: :lower)
       :ok = d.store.lease(d.tx, p, n, token)
@@ -865,21 +968,23 @@ defmodule PerimetrDrive do
   defp replace_destination(_, _, _, _, _), do: {:error, :already_exists}
 
   defp relocate(d, p, n, parent, name) do
-    moved = %{n | parent_id: parent.id, name: name}
-    :ok = d.store.move(d.tx, p, moved)
-    {:ok, moved}
+    with :ok <- if(n.parent_id == parent.id, do: :ok, else: room(d, p, parent)) do
+      moved = %{n | parent_id: parent.id, name: name}
+      :ok = d.store.move(d.tx, p, moved)
+      {:ok, moved}
+    end
   end
 
-  defp children(_, _, _, :properties, _, _), do: {:ok, []}
-  defp children(_, _, %{kind: :file}, _, _, _), do: {:ok, []}
+  # Always the whole folder, also one filled beyond the limit by an older server.
+  # A client that keeps a copy would take a missing part of the list for deletions.
+  # Nothing can grow such a folder any more, so the list needs no limit of its own.
+  defp children(_, _, %{kind: :file}, _, _), do: []
 
-  defp children(d, p, n, action, acc, cursor) do
+  defp children(d, p, n, pages, cursor) do
     page = d.store.page(d.tx, p, {:children, n.id}, cursor)
 
-    cond do
-      length(acc) + length(page) > @max_children -> {:error, :too_many}
-      length(page) < 50 -> {:ok, acc ++ page}
-      true -> children(d, p, n, action, acc ++ page, List.last(page).id)
-    end
+    if length(page) < 50,
+      do: [page | pages] |> Enum.reverse() |> Enum.concat(),
+      else: children(d, p, n, [page | pages], List.last(page).id)
   end
 end

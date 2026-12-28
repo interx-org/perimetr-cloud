@@ -4,11 +4,16 @@ defmodule PerimetrBase.Application do
   @impl true
   def start(_type, _args) do
     if Application.fetch_env!(:perimetr_base, :serve) do
-      PerimetrBase.start_link(dir: System.fetch_env!("BASE_DATA"), http: true)
+      :ok = journal()
+      PerimetrCloud.Runtime.boot()
     else
       Supervisor.start_link([], strategy: :one_for_one)
     end
   end
+
+  # The level of the configuration, warning, stays for the libraries. Our own
+  # notices tell what the service did. They name no file, user or key.
+  def journal, do: Logger.put_application_level(:perimetr_base, :notice)
 end
 
 defmodule PerimetrBase do
@@ -23,14 +28,14 @@ defmodule PerimetrBase do
 
     dir = Path.dirname(storage.code)
     docs = PerimetrBase.DriveDocs.config!() != nil
-    if docs and not runtime.drive, do: raise(ArgumentError, "CLOUD_DOCS_KEY requires Drive")
-    # A forced stop leaves the old port behind, also when Docs is now disabled.
-    PerimetrBase.DataFiles.clear_port!(dir)
+    if docs and not runtime.drive, do: raise(ArgumentError, "CLOUD_DOCS_ORIGIN requires Drive")
 
     children = [
       {PerimetrBase.Repo, qa_schema: opts[:qa_schema], qa_runtime: runtime},
       PerimetrBase.DriveSlots,
-      {PerimetrBase.Gate, {storage, runtime}}
+      {PerimetrBase.DriveSpace, dir},
+      {PerimetrBase.Gate, {storage, runtime}},
+      PerimetrBase.DrivePages
     ]
 
     children =

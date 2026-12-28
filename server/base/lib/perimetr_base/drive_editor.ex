@@ -58,6 +58,53 @@ defmodule PerimetrBase.DriveEditor do
     D.publish(handle({:staged, file, upload, peer}), session, target, total, upload)
   end
 
+  # The whole content from a page of ours. The mark names that page, so that the
+  # history can show its many saves as one, nil leaves every save visible. The
+  # version it starts from is noted too.
+  def publish_page(ctx, file, bytes, page) do
+    target = {:version, file.id, file.version}
+    mark = page_event(ctx.workspace, file.id, page)
+    started = page && DB.rows(Repo, "SELECT 1 FROM audit WHERE event=$1 LIMIT 1", [mark]) != []
+
+    with :ok <- if(started, do: :ok, else: opened(ctx.session, file)),
+         {:ok, upload} <- stage_all(handle(file), ctx.session, target, bytes) do
+      D.publish(handle({:page, file, page}), ctx.session, target, byte_size(bytes), upload)
+    end
+  end
+
+  def stage_all(d, session, target, bytes) do
+    with {:ok, %{id: upload}} <- D.begin_upload(d, session, target, byte_size(bytes), :fresh),
+         :ok <- stage_blocks(d, session, upload, 0, bytes),
+         do: {:ok, upload}
+  end
+
+  defp stage_blocks(_, _, _, _, ""), do: :ok
+
+  defp stage_blocks(d, session, upload, at, bytes) do
+    size = min(byte_size(bytes), @limit)
+    <<block::binary-size(^size), rest::binary>> = bytes
+
+    with {:ok, next} <- D.chunk(d, session, upload, at, block),
+         do: stage_blocks(d, session, upload, next, rest)
+  end
+
+  # Versions that a later one of the same page followed within the same ten
+  # minutes. They stay stored and can be restored, the history only skips them.
+  def folded(workspace, id, versions) do
+    prefix = page_event(workspace, id, "")
+
+    sql = """
+    SELECT target, event, actor, left(utc, 15) AS slot FROM audit
+    WHERE starts_with(event,$1) AND target = ANY($2::bigint[])
+    """
+
+    wanted = Enum.flat_map(versions, &[&1.version, &1.version + 1])
+    marks = Map.new(DB.rows(Repo, sql, [prefix, wanted]), &Map.pop!(&1, "target"))
+    for {v, mark} <- marks, marks[v + 1] == mark, into: MapSet.new(), do: v
+  end
+
+  defp page_event(workspace, id, page), do: Enum.join(["drive.page", workspace, id, page], ".")
+
   # What became of one publish_upload whose reply was lost. The original may have
   # been renamed, moved or replaced since. This takes the lock of publication, so
   # an unfinished commit is waited for. `total` is nil unless the caller's grant
@@ -151,8 +198,10 @@ defmodule PerimetrBase.DriveEditor do
           [event, actor]
         )
 
+      folded = folded(ctx.workspace, id, rows)
+
       versions =
-        for %{version: v, size: size} <- Enum.reverse(rows), v < last do
+        for %{version: v, size: size} <- Enum.reverse(rows), v < last, v not in folded do
           known = Map.get(facts, v, %{author: nil, time: nil, coauthors: [], restored: nil})
           Map.merge(known, %{version: v, size: size, opened: v in opened})
         end
@@ -220,7 +269,7 @@ defmodule PerimetrBase.DriveEditor do
 
   defp opened_event(workspace, id), do: Enum.join(["drive.docs.opened", workspace, id], ".")
 
-  defp handle(file), do: %{D.new({Repo, file}, __MODULE__) | store: __MODULE__}
+  defp handle(file), do: %{Drive.handle({Repo, file}, __MODULE__) | store: __MODULE__}
 
   defp writable(s, id, version) do
     with true <- D.Input.node_id?(id) and version in 1..2_147_483_647,
@@ -398,6 +447,15 @@ defmodule PerimetrBase.DriveEditor do
     else
       with :ok <- append({query, expected}, principal, file, bytes),
            do: receipt(principal, file.id, upload, file.version + 1, peer)
+    end
+  end
+
+  def append({query, {:page, expected, page}}, principal, file, bytes) do
+    with :ok <- append({query, expected}, principal, file, bytes) do
+      event = page_event(principal.workspace_id, file.id, page)
+      actor = String.to_integer(principal.account_id)
+      if page, do: 1 = DB.audit(Repo, actor, event, file.version + 1)
+      :ok
     end
   end
 

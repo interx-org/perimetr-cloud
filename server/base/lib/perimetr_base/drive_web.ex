@@ -7,6 +7,7 @@ defmodule PerimetrBase.DriveWeb do
     Drive,
     DriveDocs,
     DriveEditor,
+    DriveFiles,
     DrivePreview,
     DriveRender,
     DriveStream,
@@ -17,6 +18,9 @@ defmodule PerimetrBase.DriveWeb do
   }
 
   alias PerimetrDrive, as: D
+
+  # Values for the messages of refusals.
+  @limits %{"limit" => D.max_children()}
 
   # Plug's multipart parser normally spools uploads to disk. Only these two
   # forms accept parts, and both the envelope and each part have hard caps.
@@ -97,13 +101,35 @@ defmodule PerimetrBase.DriveWeb do
 
   defp position(_), do: nil
 
-  defp json(c, status, data),
+  def json(c, status, data),
     do: c |> put_resp_content_type("application/json") |> send_resp(status, Jason.encode!(data))
 
-  defp upload_error(c, reason) do
-    {status, key} = problem(reason)
-    json(c, status, %{error: I18n.t(key)})
+  # A reason for a program instead of a page.
+  def refuse(c, reason) do
+    case reason do
+      {:editing, names} ->
+        json(c, 409, %{error: "editing", names: names})
+
+      {:others, others} ->
+        json(c, 409, Map.put(others, :error, "others"))
+
+      _ ->
+        json(c, elem(problem(reason), 0), %{
+          error: if(is_atom(reason), do: reason, else: :unavailable)
+        })
+    end
   end
+
+  def upload_error(c, reason) do
+    {status, key} = problem(reason)
+    json(c, status, %{error: I18n.t(key, @limits)})
+  end
+
+  def call(%{method: "GET"} = conn, ["open"], p, nonce, csrf),
+    do: DriveFiles.page(conn, p, nonce, csrf)
+
+  def call(%{method: "GET"} = conn, ["content"], p, nonce, csrf),
+    do: DriveFiles.show(conn, p, nonce, csrf)
 
   def call(conn, path, p, nonce, csrf) do
     with {:ok, ctx} <- Drive.context(get_session(conn, "sid")),
@@ -197,6 +223,9 @@ defmodule PerimetrBase.DriveWeb do
       r when r in [:forbidden, :unauthorized] ->
         {403, "drive.forbidden"}
 
+      :read_only ->
+        {403, "file.read_only"}
+
       :conflict ->
         {409, "drive.conflict"}
 
@@ -215,6 +244,12 @@ defmodule PerimetrBase.DriveWeb do
       :too_large ->
         {413, "drive.too_large"}
 
+      :too_many ->
+        {507, "drive.folder_full"}
+
+      :no_space ->
+        {507, "drive.no_space"}
+
       :unavailable ->
         {503, "drive.unavailable"}
 
@@ -223,29 +258,17 @@ defmodule PerimetrBase.DriveWeb do
     end
   end
 
-  defp failure(%{path_info: ["drive", "transfer"]} = c, reason, _, _), do: upload_error(c, reason)
+  def failure(%{path_info: ["drive", "transfer"]} = c, reason, _, _), do: upload_error(c, reason)
 
   # The desktop client reads these. It needs the reason and names, not a page.
-  defp failure(%{path_info: ["drive", op]} = c, reason, _, _)
-       when op in ["versions", "rollback"] do
-    case reason do
-      {:editing, names} ->
-        json(c, 409, %{error: "editing", names: names})
-
-      {:others, others} ->
-        json(c, 409, Map.put(others, :error, "others"))
-
-      _ ->
-        json(c, elem(problem(reason), 0), %{
-          error: if(is_atom(reason), do: reason, else: :unavailable)
-        })
-    end
-  end
+  def failure(%{path_info: ["drive", op]} = c, reason, _, _)
+      when op in ["versions", "rollback"],
+      do: refuse(c, reason)
 
   # The browser gets the same refusals as a page. Only the work of others can be
   # confirmed, and the form repeats the head that the question was asked about.
-  defp failure(%{path_info: ["drive", "restore"]} = c, {kind, details}, nonce, csrf)
-       when kind in [:editing, :others] do
+  def failure(%{path_info: ["drive", "restore"]} = c, {kind, details}, nonce, csrf)
+      when kind in [:editing, :others] do
     p = c.body_params
 
     content =
@@ -274,9 +297,9 @@ defmodule PerimetrBase.DriveWeb do
     c |> put_resp_content_type("text/html") |> send_resp(409, body)
   end
 
-  defp failure(conn, reason, nonce, csrf) do
+  def failure(conn, reason, nonce, csrf) do
     {status, key} = problem(reason)
-    text = ht(key)
+    text = ht(key, @limits)
     content = ~s(<section><p>#{text}</p><a href="/drive">#{ht("drive.back")}</a></section>)
     body = HTML.render(:drive, content, nil, nil, csrf, nonce, nil, "/drive")
     conn |> put_resp_content_type("text/html") |> send_resp(status, body)
@@ -454,9 +477,16 @@ defmodule PerimetrBase.DriveWeb do
           do: form("version", csrf, fields <> file_input(), ht("drive.upload_version"))
 
       authors = DriveEditor.authors(ctx, n, vs)
+      folded = if p["all"] == "1", do: [], else: DriveEditor.folded(ctx.workspace, n.id, vs)
+      shown = Enum.reject(vs, &(&1.version in folded))
+
+      all =
+        if length(shown) < length(vs),
+          do:
+            ~s(<p><a href="/drive/history?id=#{h(n.id)}&amp;all=1">#{ht("file.all_versions")}</a></p>)
 
       rows =
-        Enum.map_join(vs, fn v ->
+        Enum.map_join(shown, fn v ->
           author = if name = authors[v.version], do: "<bdi>#{h(name)}</bdi>"
 
           restore =
@@ -473,13 +503,13 @@ defmodule PerimetrBase.DriveWeb do
       more =
         if length(vs) == 50,
           do:
-            ~s(<a href="/drive/history?id=#{h(n.id)}&amp;after=#{h(List.last(vs).version)}">#{ht("drive.next")} #{if Locale.direction() == "rtl", do: "←", else: "→"}</a>)
+            ~s(<a href="/drive/history?id=#{h(n.id)}&amp;after=#{h(List.last(vs).version)}#{if p["all"] == "1", do: "&amp;all=1"}">#{ht("drive.next")} #{if Locale.direction() == "rtl", do: "←", else: "→"}</a>)
 
       {:html,
        """
        <a href="#{h(folder_url(n.parent_id))}">↑ #{ht("drive.folder_link")}</a><h1>#{h(n.name)}</h1>
        #{edit_form(n, csrf, right in [:owner, :write])}
-       <section><h2>#{ht("drive.current", %{"version" => n.version})}</h2>#{rows}#{more}</section>
+       <section><h2>#{ht("drive.current", %{"version" => n.version})}</h2>#{rows}#{more}#{all}</section>
        #{if upload, do: "<section>" <> upload <> trash_form(n, csrf) <> "</section>"}
        """}
     end
@@ -715,6 +745,9 @@ defmodule PerimetrBase.DriveWeb do
     fields = hidden("id", n.id) <> hidden("expected", n.version)
 
     cond do
+      DriveFiles.kind(n.name) ->
+        ~s(<a class="button" href="#{h(DriveFiles.url(n.id))}">#{ht("file.open")}</a>)
+
       DriveDocs.origin() ->
         if DriveDocs.mode(n.name), do: form("docs", csrf, fields, ht("drive.docs"))
 

@@ -45,6 +45,7 @@ defmodule PerimetrBase.Storage do
         PerimetrBase.PositionStore.open!(Repo, fresh, &schema_digest/2)
         PerimetrBase.PersonnelStore.open!(Repo, fresh, &schema_digest/2)
         PerimetrBase.StructureStore.open!(Repo, fresh, &schema_digest/2)
+        PerimetrBase.Computers.open!(Repo, fresh, storage.restore, &schema_digest/2)
         DB.run(Repo, "DELETE FROM sessions")
 
         if storage.restore do

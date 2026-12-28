@@ -1,0 +1,371 @@
+defmodule PerimetrCloud.Runtime do
+  @moduledoc """
+  The whole service in one process: private PostgreSQL, the site, the document engine.
+
+  They start in this order and stop in reverse, so open documents are settled
+  while the site and the database still work. Losing the database or the site
+  ends the service and systemd starts it again. Losing the engine does not.
+  """
+  use Supervisor
+  import PerimetrCloud.Refused, only: [need!: 2]
+  alias PerimetrCloud.{Files, Postgres, Refused, TLS}
+
+  @status "status.json"
+
+  @doc "Entry point of the release. `<home>/releases/<revision>` is where it runs from."
+  def boot do
+    package = Path.expand(System.fetch_env!("RELEASE_ROOT"))
+    home = home!(package)
+
+    result =
+      try do
+        revision = PerimetrCloud.System.package!(package)
+        start_link(home: home, package: package, revision: revision)
+      rescue
+        error in Refused -> {:error, error}
+      end
+
+    with {:error, reason} <- result do
+      IO.puts(:stderr, "Cannot start: " <> explain(reason))
+      System.halt(1)
+    end
+  end
+
+  def home!(package) do
+    releases = Path.dirname(package)
+    need!(Path.basename(releases) == "releases", "the package is not in its release folder")
+    Path.dirname(releases)
+  end
+
+  def start_link(opts) do
+    {:ok, meta} = prepare(opts)
+
+    case Supervisor.start_link(__MODULE__, Keyword.put(opts, :meta, meta)) do
+      {:error, reason} -> {:error, refusal(reason) || reason}
+      other -> other
+    end
+  rescue
+    error in Refused -> {:error, error}
+  end
+
+  # Everything that can be refused without starting anything.
+  defp prepare(opts) do
+    state = Path.join(opts[:home], "state")
+    Files.private!(opts[:home])
+    File.rm(Path.join(opts[:home], @status))
+    meta = existing!(state, opts[:revision])
+    PerimetrCloud.System.network!(meta["host"], meta["clients"])
+    port = PerimetrCloud.System.check_port!(meta["port"])
+    for p <- [port, port + 1], do: PerimetrCloud.System.free_port!(meta["host"], p)
+    Postgres.install!(opts[:package], state)
+    if TLS.renew!(state, meta["host"]), do: IO.puts("HTTPS certificate renewed under the same CA")
+    {:ok, meta}
+  end
+
+  @doc "The record of an installation that belongs to exactly this folder and build."
+  def existing!(state, revision) do
+    Files.private!(state)
+    meta = json!(state, "installation.json")
+    cluster = state |> Path.join("cluster") |> Files.read!(40)
+
+    need!(
+      meta["root"] == state and meta["target"] == "ubuntu" and is_integer(meta["port"]),
+      "the data belongs to another installation"
+    )
+
+    need!(meta["revision"] == revision, "the data belongs to another build; use update")
+
+    need!(
+      cluster == meta["cluster"] and cluster == Postgres.dbid(Path.join(state, "db")),
+      "the database belongs to another installation"
+    )
+
+    Files.private!(Path.join(state, "data"))
+
+    if File.exists?(Path.join(state, "data/RESTORE")) do
+      # Only a restore that checked every file leaves this receipt.
+      receipt =
+        if File.exists?(Path.join(state, "restored.json")), do: json!(state, "restored.json")
+
+      need!(
+        is_map(receipt) and receipt["root"] == state and receipt["cluster"] == cluster and
+          to_string(receipt["manifest"]) =~ ~r/\A[0-9a-f]{64}\z/,
+        "this copy was not restored completely"
+      )
+    end
+
+    meta
+  end
+
+  @impl true
+  def init(opts) do
+    Supervisor.init(
+      [
+        {__MODULE__.Database, opts},
+        %{id: PerimetrBase, type: :supervisor, start: {__MODULE__, :start_base, [opts]}},
+        {__MODULE__.Engine, opts}
+      ],
+      strategy: :one_for_all,
+      max_restarts: 0
+    )
+  end
+
+  @doc false
+  def start_base(opts) do
+    state = Path.join(opts[:home], "state")
+    meta = opts[:meta]
+
+    env = %{
+      "BASE_PG_HOST" => "127.0.0.1",
+      "BASE_PG_PORT" => to_string(__MODULE__.Database.port()),
+      "BASE_PG_DATABASE" => "perimetr_base_qa",
+      "BASE_PG_USER" => "perimetr_base_qa",
+      "BASE_PG_PASSWORD" => Postgres.credentials(state)["app"],
+      "BASE_PG_SYSTEM_ID" => meta["cluster"],
+      "BASE_MANAGED_QA" => "1",
+      "BASE_DRIVE_QA" => "1",
+      "BASE_BUILD_SHA" => opts[:revision],
+      "BASE_HTTP_PORT" => to_string(meta["port"]),
+      "CLOUD_LAN" => meta["host"],
+      "CLOUD_CLIENTS" => meta["clients"],
+      "CLOUD_CERT" => Path.join(state, "server.crt"),
+      "CLOUD_KEY" => Path.join(state, "server.key"),
+      "CLOUD_DOCS_ORIGIN" => "https://#{meta["host"]}:#{meta["port"] + 1}"
+    }
+
+    # The site reads its settings once, here. Programs started later must not
+    # inherit them, and nothing set from outside may take part.
+    clear_env()
+    System.put_env(env)
+
+    try do
+      PerimetrBase.start_link(dir: Path.join(state, "data"), http: true)
+    after
+      clear_env()
+    end
+  end
+
+  defp clear_env do
+    for {name, _} <- System.get_env(),
+        String.starts_with?(name, ["BASE_", "CLOUD_", "PG"]),
+        do: System.delete_env(name)
+  end
+
+  ## Seen from the command line
+
+  @doc "What the running service wrote about itself, `nil` when it is stopped."
+  def status(home) do
+    path = Path.join(home, @status)
+    if File.exists?(path), do: json!(home, @status)
+  end
+
+  @doc false
+  def publish(home, status),
+    do: Files.atomic!(Path.join(home, @status), Jason.encode!(status))
+
+  @doc "Two answers of our own site over HTTPS, checked against our own authority."
+  def ready?(host, port, state, revision) do
+    get(host, port, state, "/qa/revision") == revision and
+      get(host, port, state, "/health") == "ok"
+  end
+
+  defp get(host, port, state, path) do
+    {:ok, ip} = :inet.parse_ipv4strict_address(to_charlist(host))
+
+    options = [
+      mode: :binary,
+      active: false,
+      verify: :verify_peer,
+      cacertfile: Path.join(state, "ca.crt"),
+      versions: [:"tlsv1.3", :"tlsv1.2"],
+      log_level: :none
+    ]
+
+    with {:ok, socket} <- :ssl.connect(ip, port, options, 3000) do
+      request = "GET #{path} HTTP/1.1\r\nHost: #{host}:#{port}\r\nConnection: close\r\n\r\n"
+      :ssl.send(socket, request)
+      reply = receive_all(socket, "")
+      :ssl.close(socket)
+
+      with ["HTTP/1.1 200" <> _, body] <- String.split(reply, "\r\n\r\n", parts: 2),
+           do: String.trim(body)
+    end
+  end
+
+  defp receive_all(socket, data) when byte_size(data) < 65_536 do
+    case :ssl.recv(socket, 0, 3000) do
+      {:ok, more} -> receive_all(socket, data <> more)
+      _ -> data
+    end
+  end
+
+  defp receive_all(_, data), do: data
+
+  defp json!(dir, name), do: dir |> Path.join(name) |> Files.read!(4096) |> Jason.decode!()
+
+  defp explain(%Refused{message: message}), do: message
+  defp explain(_), do: "a part of the service failed; see the messages above"
+
+  defp refusal(%Refused{} = error), do: error
+  defp refusal(reason) when is_tuple(reason), do: reason |> Tuple.to_list() |> refusal()
+  defp refusal([head | tail]), do: refusal(head) || refusal(tail)
+  defp refusal(_), do: nil
+end
+
+defmodule PerimetrCloud.Runtime.Database do
+  @moduledoc false
+  use GenServer, shutdown: 90_000
+  alias PerimetrCloud.Postgres
+
+  @watch 5000
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  def port, do: GenServer.call(__MODULE__, :port)
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+    state = Path.join(opts[:home], "state")
+    ident = opts[:meta]["cluster"]
+    {:ok, port} = Postgres.start(state, ident)
+    Process.send_after(self(), :watch, @watch)
+    {:ok, %{state: state, ident: ident, port: port}}
+  end
+
+  @impl true
+  def handle_call(:port, _from, db), do: {:reply, db.port, db}
+
+  @impl true
+  def handle_info(:watch, db) do
+    if Postgres.running_port(db.state) == db.port do
+      Process.send_after(self(), :watch, @watch)
+      {:noreply, db}
+    else
+      {:stop, :database_lost, db}
+    end
+  end
+
+  def handle_info(_, db), do: {:noreply, db}
+
+  @impl true
+  def terminate(:database_lost, _), do: :ok
+  def terminate(_, db), do: Postgres.stop(db.state, db.port, db.ident)
+end
+
+defmodule PerimetrCloud.Runtime.Engine do
+  @moduledoc false
+  # Keeps the document engine part alive apart from the site, and publishes its
+  # state for `perimetr status` and for the installer.
+  use GenServer, shutdown: 150_000
+  alias PerimetrCloud.Runtime
+
+  @poll 1000
+  @longest 300_000
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+    send(self(), :poll)
+    {:ok, %{opts: opts, pid: nil, delay: 1000, shown: nil}, {:continue, :start}}
+  end
+
+  @impl true
+  def handle_continue(:start, data), do: {:noreply, start(data)}
+
+  @impl true
+  def handle_info(:start, data), do: {:noreply, start(data)}
+
+  def handle_info(:poll, data) do
+    Process.send_after(self(), :poll, @poll)
+    {:noreply, show(data, if(data.pid, do: ask(), else: {:failed, "stopped"}))}
+  end
+
+  def handle_info({:EXIT, pid, _reason}, %{pid: pid} = data) when is_pid(pid),
+    do: {:noreply, retry(%{data | pid: nil})}
+
+  def handle_info(_, data), do: {:noreply, data}
+
+  @impl true
+  def terminate(_, data) do
+    if data.pid do
+      wait = Map.get(spec(data.opts), :shutdown, 120_000)
+      Process.exit(data.pid, :shutdown)
+
+      receive do
+        {:EXIT, pid, _} when pid == data.pid -> :ok
+      after
+        if(is_integer(wait), do: wait, else: 120_000) -> Process.exit(data.pid, :kill)
+      end
+    end
+
+    File.rm(Path.join(data.opts[:home], "status.json"))
+  end
+
+  defp start(data) do
+    {module, function, args} = spec(data.opts).start
+
+    case apply(module, function, args) do
+      {:ok, pid} -> %{data | pid: pid}
+      _ -> retry(data)
+    end
+  end
+
+  # The part may be starting again at this moment.
+  defp ask do
+    office().status()
+  rescue
+    _ -> {:failed, "no answer"}
+  catch
+    :exit, _ -> {:failed, "no answer"}
+  end
+
+  defp retry(data) do
+    Process.send_after(self(), :start, data.delay)
+    %{data | delay: min(data.delay * 2, @longest)}
+  end
+
+  defp show(data, status) do
+    # A long quiet run forgives earlier failures.
+    data = if status == :ready, do: %{data | delay: 1000}, else: data
+
+    if status != data.shown do
+      {office, reason} =
+        case status do
+          {:failed, reason} -> {"failed", text(reason)}
+          other -> {to_string(other), nil}
+        end
+
+      Runtime.publish(data.opts[:home], %{
+        revision: data.opts[:revision],
+        office: office,
+        reason: reason,
+        unlimited: if(status == :ready, do: office().unlimited(), else: [])
+      })
+    end
+
+    %{data | shown: status}
+  end
+
+  defp text(reason) when is_binary(reason), do: reason
+  defp text(%{__exception__: true} = error), do: Exception.message(error)
+  defp text(reason), do: inspect(reason)
+
+  defp spec(opts) do
+    state = Path.join(opts[:home], "state")
+    meta = opts[:meta]
+
+    office().child_spec(%{
+      home: opts[:home],
+      state: state,
+      host: meta["host"],
+      port: meta["port"] + 1,
+      clients: meta["clients"],
+      cert: Path.join(state, "server.crt"),
+      key: Path.join(state, "server.key")
+    })
+  end
+
+  defp office, do: PerimetrCloud.System.part(:office)
+end

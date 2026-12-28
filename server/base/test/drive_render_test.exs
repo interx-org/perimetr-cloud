@@ -21,17 +21,16 @@ defmodule PerimetrBase.DriveRenderTest do
         do: assert({:error, :unavailable} == Render.config("1024", bad))
   end
 
-  test "one frame contains ASCII key, extension code and unchanged binary" do
-    key = String.duplicate("b", 64)
-
-    for {name, code} <- [{"a.DOCX", ?W}, {"a.Xlsx", ?X}, {"a.pdf", ?P}] do
-      assert Render.format(name) == code
-
-      assert IO.iodata_to_binary(Render.frame(key, code, <<0, 255>>)) ==
-               <<key::binary, code, 0, 255>>
-    end
+  test "only Word, Excel and PDF have a preview" do
+    for {name, code} <- [{"a.DOCX", ?W}, {"a.Xlsx", ?X}, {"a.pdf", ?P}],
+        do: assert(Render.format(name) == code)
 
     for name <- ~w(a.doc a.html a.pdf.exe a xlsx), do: refute(Render.format(name))
+  end
+
+  test "without a running engine there is no preview" do
+    assert Render.render(?P, "%PDF-1.4") == {:error, :unavailable}
+    assert Render.render(?W, "no document") == {:error, :unavailable}
   end
 
   defp chunk(type, body) do
@@ -45,33 +44,15 @@ defmodule PerimetrBase.DriveRenderTest do
       chunk("IDAT", :zlib.compress(:binary.copy(<<0>>, (w + 1) * h))) <> chunk("IEND", "")
   end
 
-  defp page(bytes), do: <<byte_size(bytes)::32, bytes::binary>>
-
   test "one to 24 ordered pages including boundary dimensions" do
     a = png(2400, 1)
     b = png(1, 2400)
-    assert {:ok, [^a]} = Render.parse("O" <> page(a))
-    assert {:ok, [^a, ^b]} = Render.parse("O" <> page(a) <> page(b))
-    assert {:ok, pages} = Render.parse("O" <> :binary.copy(page(a), 24))
-    assert pages == List.duplicate(a, 24)
-  end
 
-  test "reject bad status, lengths, excess pages, oversized frames and trailing data" do
-    p = page(png(1, 1))
+    for pages <- [[a], [a, b], List.duplicate(a, 24)],
+        do: assert(Render.check(pages) == {:ok, pages})
 
-    for packet <- [
-          "",
-          "O",
-          "E" <> p,
-          <<?O, 0::32>>,
-          <<?O, 0xFFFFFFFF::32, p::binary>>,
-          "O" <> p <> "x",
-          "O" <> p <> page(""),
-          "O" <> :binary.copy(p, 25),
-          "O" <> :binary.copy("x", 25_165_824)
-        ] do
-      assert Render.parse(packet) == {:error, :unavailable}
-    end
+    for pages <- [[], List.duplicate(a, 25)],
+        do: assert(Render.check(pages) == {:error, :unavailable})
   end
 
   test "reject malformed PNGs, even after a valid page" do
@@ -88,7 +69,7 @@ defmodule PerimetrBase.DriveRenderTest do
           binary_part(image, 0, byte_size(image) - 1),
           image <> "extra"
         ] do
-      assert Render.parse("O" <> page(image) <> page(bad)) == {:error, :unavailable}
+      assert Render.check([image, bad]) == {:error, :unavailable}
     end
   end
 end

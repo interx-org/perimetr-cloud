@@ -4,14 +4,14 @@ defmodule PerimetrBase.DriveStream do
   alias PerimetrBase.Drive
   alias PerimetrDrive, as: D
 
-  def download(conn, session, n, root) do
+  def download(conn, session, n, root, type \\ "application/octet-stream") do
     tag = D.etag(n)
 
     c =
       conn
       |> put_resp_header("etag", tag)
       |> put_resp_header("accept-ranges", "bytes")
-      |> put_resp_content_type("application/octet-stream", nil)
+      |> put_resp_content_type(type, nil)
 
     ranges =
       if get_req_header(c, "if-range") in [[], [tag]], do: get_req_header(c, "range"), else: []
@@ -112,10 +112,15 @@ defmodule PerimetrBase.DriveStream do
 
     with {:ok, total} <- length_header(c),
          {:ok, date} <- date_header(c),
-         {:ok, %{id: id}} <- D.begin_upload(Drive.handle(), s, target, total),
-         {:ok, c} <- receive_blocks(c, s, root, id, 0, ""),
-         {:ok, n} <- D.publish(Drive.handle(), s, target, total, id, date) do
-      {:ok, c, n}
+         {:ok, %{id: id}} <- D.begin_upload(Drive.handle(), s, target, total) do
+      with {:ok, c} <- receive_blocks(c, s, root, id, 0, ""),
+           {:ok, n} <- D.publish(Drive.handle(), s, target, total, id, date) do
+        {:ok, c, n}
+      else
+        error ->
+          D.abandon(Drive.handle(), s, target, total, id)
+          error
+      end
     end
   end
 

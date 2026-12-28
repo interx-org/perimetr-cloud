@@ -1,8 +1,8 @@
 defmodule PerimetrBase.DriveRender do
   @moduledoc false
-  @limit 25_165_824
+  alias PerimetrCloud.Office.Preview
   @failure {:error, :unavailable}
-  @options [:binary, packet: 4, packet_size: @limit, active: false, send_timeout: 5000]
+  @kinds %{?W => "docx", ?X => "xlsx", ?P => "pdf"}
 
   def format(name) do
     case String.downcase(Path.extname(name), :ascii) do
@@ -13,6 +13,7 @@ defmodule PerimetrBase.DriveRender do
     end
   end
 
+  # For the address of the old paragraph editor, `DriveEditor.request/3`.
   def config(port, key) do
     with true <- is_binary(port) and Regex.match?(~r/\A[0-9]{4,5}\z/, port),
          n when n in 1024..65535 <- String.to_integer(port),
@@ -23,37 +24,17 @@ defmodule PerimetrBase.DriveRender do
     end
   end
 
+  @doc "The pages of a file as pictures."
   def render(code, bytes) do
-    with {:ok, port, key} <-
-           config(System.get_env("CLOUD_RENDER_PORT"), System.get_env("CLOUD_RENDER_KEY")),
-         {:ok, socket} <- :gen_tcp.connect({127, 0, 0, 1}, port, @options, 5000) do
-      try do
-        with :ok <- :gen_tcp.send(socket, frame(key, code, bytes)),
-             {:ok, packet} <- :gen_tcp.recv(socket, 0, 50_000) do
-          parse(packet)
-        else
-          _ -> @failure
-        end
-      after
-        :gen_tcp.close(socket)
-      end
-    else
-      _ -> @failure
-    end
+    with {:ok, pages} <- Preview.render(Map.fetch!(@kinds, code), bytes),
+         do: check(pages),
+         else: (_ -> @failure)
   end
 
-  def frame(key, code, bytes), do: [key, code, bytes]
+  def check(pages) when length(pages) in 1..24,
+    do: if(Enum.all?(pages, &png?/1), do: {:ok, pages}, else: @failure)
 
-  def parse(<<?O, rest::binary>>) when byte_size(rest) < @limit, do: pages(rest, [])
-  def parse(_), do: @failure
-
-  defp pages("", [_ | _] = acc), do: {:ok, Enum.reverse(acc)}
-
-  defp pages(<<size::32, png::binary-size(size), rest::binary>>, acc) when length(acc) < 24 do
-    if png?(png), do: pages(rest, [png | acc]), else: @failure
-  end
-
-  defp pages(_, _), do: @failure
+  def check(_), do: @failure
 
   # Check the PNG container without inflating any image data in Base.
   defp png?(

@@ -13,29 +13,79 @@ defmodule PerimetrBase.DAV do
 
   def call(conn) do
     with :ok <- local(conn),
-         {:ok, root, session} <- credentials(conn),
+         {:ok, entrance, session} <- credentials(conn),
          {:ok, parts} <- DriveWire.path(conn.request_path),
          {:ok, conditions} <- conditions(conn) do
-      execute(conn, session, root, parts, conditions)
+      enter(conn, session, entrance, parts, conditions)
     else
       {:error, reason} -> failure(conn, reason)
     end
   rescue
-    _ -> send_resp(conn, 503, "")
+    error -> failure(conn, if(D.no_space?(error), do: :no_space, else: :unavailable))
   catch
     :throw, {:http, code} -> send_resp(conn, code, "")
     :exit, _ -> send_resp(conn, 503, "")
   end
 
-  defp execute(%{method: "PUT"} = conn, s, root, parts, conditions) do
-    case DriveStream.put(conn, s, root, parts, conditions) do
-      {:ok, c, n} -> respond(c, parts, {:ok, n})
+  # A network drive password opens the inside of one folder.
+  defp enter(conn, s, root, parts, conditions) when is_binary(root),
+    do: execute(conn, s, root, [], parts, conditions)
+
+  # A computer of the desktop program finds all folders of the person. Their labels
+  # are the first part of the path. Files live only inside of a folder.
+  defp enter(conn, _, roots, [], _) when is_list(roots) do
+    with true <- conn.method in ["OPTIONS", "PROPFIND"] or {:error, :forbidden},
+         true <- length(roots) <= D.max_children() or {:error, :too_many},
+         {:ok, action, c} <- action(conn) do
+      top = %{id: String.duplicate("0", 32), label: "", modified: 0}
+      nodes = if action == :children, do: [top | roots], else: [top]
+      respond(c, [], {:ok, Enum.map(nodes, &entry/1)})
+    else
       {:error, reason} -> failure(conn, reason)
     end
   end
 
-  defp execute(conn, s, root, parts, conditions) do
-    with {:ok, action, c} <- action(conn) do
+  defp enter(conn, s, roots, [name | rest], conditions) do
+    case {Enum.find(roots, &(D.Input.key(&1.label) == D.Input.key(name))), conn.method, rest} do
+      {%{id: root, label: label}, _, _} -> execute(conn, s, root, [label], rest, conditions)
+      {nil, "MKCOL", []} -> create(conn, s, name)
+      {nil, "PUT", []} -> failure(conn, :forbidden)
+      _ -> failure(conn, :not_found)
+    end
+  end
+
+  defp entry(root) do
+    %{
+      id: root.id,
+      name: root.label,
+      kind: :folder,
+      version: nil,
+      size: 0,
+      modified: root.modified,
+      locked: false
+    }
+  end
+
+  defp create(conn, s, name) do
+    with {:ok, :mkdir, c} <- action(conn),
+         {:ok, _} = result <- D.create_folder(Drive.handle(), s, nil, name) do
+      respond(c, [name], result)
+    else
+      {:error, reason} -> failure(conn, reason)
+    end
+  end
+
+  # `top` is the path of the root for this caller. Drive itself starts below it.
+  defp execute(%{method: "PUT"} = conn, s, root, top, parts, conditions) do
+    case DriveStream.put(conn, s, root, parts, conditions) do
+      {:ok, c, n} -> respond(c, top ++ parts, {:ok, n})
+      {:error, reason} -> failure(conn, reason)
+    end
+  end
+
+  defp execute(conn, s, root, top, parts, conditions) do
+    with {:ok, action, c} <- action(conn),
+         {:ok, action} <- below(action, top) do
       case D.path(Drive.handle(), s, root, parts, action, conditions) do
         {:error, reason} ->
           failure(c, reason)
@@ -58,12 +108,22 @@ defmodule PerimetrBase.DAV do
           c |> put_resp_header("etag", D.etag(n)) |> send_resp(status, "")
 
         result ->
-          respond(c, parts, result)
+          respond(c, top ++ parts, result)
       end
     else
       {:error, reason} -> failure(conn, reason)
     end
   end
+
+  # Nothing moves from one root to another, here as everywhere else.
+  defp below({:move, [name | parts]}, [label]) do
+    if D.Input.key(name) == D.Input.key(label),
+      do: {:ok, {:move, parts}},
+      else: {:error, :forbidden}
+  end
+
+  defp below({:move, []}, [_]), do: {:error, :forbidden}
+  defp below(action, _), do: {:ok, action}
 
   defp local(c) do
     if PerimetrBase.RuntimeConfig.client?(
@@ -83,9 +143,22 @@ defmodule PerimetrBase.DAV do
   end
 
   defp credentials(c) do
-    with ["Basic " <> encoded] when byte_size(encoded) <= 128 <-
-           get_req_header(c, "authorization"),
-         {:ok, <<root::binary-size(32), ":", secret::binary-size(43)>> = pair} <-
+    case get_req_header(c, "authorization") do
+      ["Basic " <> encoded] when byte_size(encoded) <= 128 -> pair(encoded)
+      ["Bearer " <> token] -> computer(token)
+      _ -> {:error, :unauthorized}
+    end
+  end
+
+  defp computer(token) do
+    case Drive.entrance(token) do
+      {:ok, {ctx, roots}} -> {:ok, roots, ctx.session}
+      {:error, _} -> {:error, :unauthorized}
+    end
+  end
+
+  defp pair(encoded) do
+    with {:ok, <<root::binary-size(32), ":", secret::binary-size(43)>> = pair} <-
            Base.decode64(encoded),
          true <- D.Input.node_id?(root),
          true <- Regex.match?(~r/\A[A-Za-z0-9_-]{43}\z/, secret) do
@@ -330,6 +403,17 @@ defmodule PerimetrBase.DAV do
   defp failure(c, :unauthorized),
     do: c |> put_resp_header("www-authenticate", ~s(Basic realm="Drive QA")) |> send_resp(401, "")
 
+  # Two reasons share 507. The first condition is that of RFC 4331.
+  defp failure(c, reason) when reason in [:no_space, :too_many] do
+    condition =
+      if reason == :no_space,
+        do: "<D:sufficient-disk-space/>",
+        else:
+          ~s(<P:folder-limit xmlns:P="urn:perimetr:drive">#{D.max_children()}</P:folder-limit>)
+
+    xml(c, 507, ~s(<D:error xmlns:D="DAV:">#{condition}</D:error>))
+  end
+
   defp failure(c, :method), do: c |> put_resp_header("allow", @allow) |> send_resp(405, "")
 
   defp failure(c, reason) do
@@ -364,9 +448,6 @@ defmodule PerimetrBase.DAV do
 
         {_, :locked} ->
           423
-
-        {_, :too_many} ->
-          507
 
         {_, :unavailable} ->
           503

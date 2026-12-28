@@ -29,6 +29,21 @@ defmodule PerimetrDrive.Input do
     end
   end
 
+  @doc "The name of a person as a part of a file name."
+  def person(name) do
+    name
+    |> String.normalize(:nfkc)
+    |> String.replace(~r/[^\p{L}\p{M}\p{N}'’.-]+/u, " ")
+    |> String.trim()
+    |> clip(100)
+    |> String.trim()
+  end
+
+  @doc "As many whole characters as fit into `room` bytes."
+  def clip("", _), do: ""
+  def clip(text, room) when byte_size(text) <= room, do: text
+  def clip(text, room), do: text |> String.slice(0..-2//1) |> clip(room)
+
   defp safe?(name) do
     name == String.trim(name) and not String.ends_with?(name, ".") and
       not Regex.match?(~r/[<>:"\/\\|?*\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u, name) and

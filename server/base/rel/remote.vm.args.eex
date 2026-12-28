@@ -1,0 +1,8 @@
+## Do not spin while idle: other services share this server.
++sbwt none
++sbwtdcpu none
++sbwtdio none
+## No listening port for other nodes.
+-start_epmd false
+## Ctrl+C ends a command at once instead of opening the menu of Erlang.
++Bd

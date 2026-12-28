@@ -9,6 +9,8 @@ defmodule PerimetrBase.HTML do
   @client (for app <- [:phoenix, :phoenix_live_view], into: "" do
              File.read!(Application.app_dir(app, "priv/static/#{app}.min.js")) <> "\n;\n"
            end)
+  # AGPL-3.0, section 13: everybody who uses the server is offered its source code.
+  @source "https://github.com/interx-org/perimetr-cloud"
   alias PerimetrBase.{I18n, Locale}
   import PerimetrBase.I18n, only: [t: 1, t: 2]
 
@@ -59,6 +61,7 @@ defmodule PerimetrBase.HTML do
     <body><header><div class="bar"><a class="brand" href="/"><b aria-hidden="true">#{ht("brand.icon")}</b>#{ht("brand.name")} <span>#{ht("brand.cloud")}</span></a>
     #{nav(user, csrf)}#{language(csrf, return_to, view)}</div></header><main class="#{if user, do: "wide", else: "entry"}">
     #{content(view, data, org, csrf)}</main>
+    <footer><a href="#{@source}" target="_blank" rel="noopener noreferrer">#{ht("footer.source")}</a> · AGPL-3.0</footer>
     <aside class="notice" data-kind="#{kind}" #{attr("hidden", message == "")}>
     <span role="status" aria-atomic="true">#{h(message)}</span>
     <button type="button" aria-label="#{ht("notice.close")}" hidden>×</button></aside>
@@ -98,8 +101,12 @@ defmodule PerimetrBase.HTML do
         do: ~s(<a href="/manage">#{ht("nav.manage")}</a><a href="/audit">#{ht("nav.audit")}</a>),
         else: ""
 
+    computers =
+      if PerimetrBase.Gate.drive?() and user["role"] in ["owner", "employee"],
+        do: ~s(<a href="/computers">#{ht("nav.computers")}</a>)
+
     """
-    <nav><a href="/">#{ht("nav.contacts")}</a>#{if PerimetrBase.Gate.drive?() and user["role"] == "employee", do: ~s(<a href="/drive">#{ht("nav.drive")}</a>)}#{admin}<a href="/password">#{ht("nav.password")}</a>
+    <nav><a href="/">#{ht("nav.contacts")}</a>#{if PerimetrBase.Gate.drive?() and user["role"] == "employee", do: ~s(<a href="/drive">#{ht("nav.drive")}</a>)}#{admin}#{computers}<a href="/password">#{ht("nav.password")}</a>
     <span>#{ht("role." <> user["role"])}</span>#{form("/logout", csrf, "", ht("nav.logout"), "plain")}</nav>
     """
   end
@@ -178,6 +185,24 @@ defmodule PerimetrBase.HTML do
     """
   end
 
+  defp content(:computers, rows, _, csrf) do
+    list =
+      Enum.map_join(rows, fn row ->
+        """
+        <div class="contact"><strong>#{h(row["name"])}</strong><span>#{h(row["person"])}</span>
+        <span>#{ht("computers.used", %{"time" => time(row["used"])})}</span>
+        <span>#{ht("computers.created", %{"time" => time(row["created"])})}</span>
+        #{form("/computers/#{row["id"]}", csrf, "", ht("computers.revoke"), "row")}</div>
+        """
+      end)
+
+    """
+    <h1>#{ht("computers.title")}</h1>
+    <section><p>#{ht("computers.hint")}</p>
+    #{if rows == [], do: "<p>#{ht("computers.empty")}</p>", else: list}</section>
+    """
+  end
+
   defp content(view, content, _, _) when view in [:live, :editor], do: content
 
   defp content(:audit, rows, _, _) do
@@ -195,6 +220,9 @@ defmodule PerimetrBase.HTML do
     <th>#{ht("audit.event")}</th><th>#{ht("audit.target")}</th></tr></thead><tbody>#{events}</tbody></table></section>
     """
   end
+
+  defp time(seconds),
+    do: seconds |> DateTime.from_unix!() |> Calendar.strftime("%Y-%m-%d %H:%M UTC")
 
   defp card(person) do
     detail =

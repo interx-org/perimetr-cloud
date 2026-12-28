@@ -77,8 +77,14 @@ defmodule PerimetrBase.PilotTest do
     assert setup.resp_body =~ "Создайте файловое облако для организации"
     assert setup.resp_body =~ "Диск входит в бесплатную версию"
 
-    assert setup.resp_body =~
-             "пока доступны только настройки организации и справочник сотрудников"
+    # The first page promises files only where the Drive is on.
+    {shown, hidden} =
+      if System.get_env("BASE_DRIVE_QA") == "1",
+        do: {"setup.drive", "setup.directory"},
+        else: {"setup.directory", "setup.drive"}
+
+    assert setup.resp_body =~ localized("ru", shown)
+    refute setup.resp_body =~ localized("ru", hidden)
 
     refute setup.resp_body =~ ~r/баз[ау]/iu
     assert setup.resp_body =~ "<button>Создать облако</button>"
@@ -127,13 +133,11 @@ defmodule PerimetrBase.PilotTest do
     assert statuses == [ok: 303, ok: 403, ok: 403, ok: 403]
     assert [%{"id" => 1, "role" => "owner"}] = rows("SELECT id, role FROM users")
 
-    assert [
-             %{"event" => "positions.initialized"},
-             %{"event" => "personnel.initialized"},
-             %{"event" => "structure.initialized"},
-             %{"event" => "owner.setup"}
-           ] =
-             rows("SELECT event FROM audit ORDER BY id")
+    drive = if System.get_env("BASE_DRIVE_QA") == "1", do: ["drive.qa.initialized"], else: []
+
+    assert Enum.map(rows("SELECT event FROM audit ORDER BY id"), & &1["event"]) ==
+             drive ++
+               ~w(positions.initialized personnel.initialized structure.initialized owner.setup)
 
     assert [%{"count" => 1}] = rows("SELECT count(*) FROM used_codes")
     refute File.exists?(Path.join(ctx.dir, "setup.code"))
@@ -2177,6 +2181,7 @@ defmodule PerimetrBase.PilotTest do
     {:ok, repo} = Repo.start_link(qa_schema: schema)
 
     try do
+      DB.run(Repo, "DROP SCHEMA IF EXISTS #{schema}_computers CASCADE")
       DB.run(Repo, "DROP SCHEMA IF EXISTS #{schema}_structure CASCADE")
       DB.run(Repo, "DROP SCHEMA IF EXISTS #{schema}_personnel CASCADE")
       DB.run(Repo, "DROP SCHEMA IF EXISTS #{schema}_positions CASCADE")
@@ -2463,24 +2468,35 @@ defmodule PerimetrBase.PilotTest do
                )
     end
 
+    # Blocks are Base64 text in these tests and raw bytes in the service.
     defp enable_docs(ctx) do
-      key = random()
-      env = %{"CLOUD_DOCS_KEY" => key, "CLOUD_DOCS_ORIGIN" => "https://10.0.0.9:8443"}
-      previous = Map.new(env, fn {name, _} -> {name, System.get_env(name)} end)
-      on_exit(fn -> System.put_env(previous) end)
+      previous = System.get_env("CLOUD_DOCS_ORIGIN")
+
+      on_exit(fn ->
+        if previous,
+          do: System.put_env("CLOUD_DOCS_ORIGIN", previous),
+          else: System.delete_env("CLOUD_DOCS_ORIGIN")
+      end)
+
       stop_supervised!(PerimetrBase)
-      System.put_env(env)
+      System.put_env("CLOUD_DOCS_ORIGIN", "https://10.0.0.9:8443")
       boot(ctx)
 
       fn op, cap, extra ->
-        port = Path.join(ctx.dir, "docs.port") |> File.read!() |> String.trim()
-        opts = [:binary, packet: 4, active: false]
-        {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, String.to_integer(port), opts)
-        request = Map.merge(%{"key" => key, "op" => op, "cap" => cap}, extra)
-        :ok = :gen_tcp.send(socket, Jason.encode!(request))
-        {:ok, reply} = :gen_tcp.recv(socket, 0, 20_000)
-        :gen_tcp.close(socket)
-        Jason.decode!(reply)
+        fields =
+          Map.new(extra, fn
+            {"data", data} -> {:data, Base.decode64!(data)}
+            {key, value} -> {String.to_existing_atom(key), value}
+          end)
+
+        reply =
+          case PerimetrBase.DriveDocs.call(String.to_existing_atom(op), cap, fields) do
+            {:ok, %{data: data} = reply} -> %{reply | data: Base.encode64(data)}
+            {:ok, reply} -> reply
+            {:error, reason} -> %{error: reason}
+          end
+
+        reply |> Map.put(:ok, not is_map_key(reply, :error)) |> Jason.encode!() |> Jason.decode!()
       end
     end
 
@@ -2497,6 +2513,347 @@ defmodule PerimetrBase.PilotTest do
       assert [[_, cap]] = Regex.scan(~r/name="cap" value="([\w-]{43})"/, page.resp_body)
       assert length(Regex.scan(~r/ name="/, page.resp_body)) == 1
       cap
+    end
+
+    # The page of a file, and what its script sends.
+    defp file_page(session, id) do
+      page = get("/drive/open?id=" <> id, session)
+      attr = fn name -> Regex.run(~r/ data-#{name}="([^"]*)"/, page.resp_body) end
+
+      with 200 <- page.status, [_, encoding] <- attr.("encoding") do
+        [_, data] =
+          Regex.run(~r|<script type="text/plain" id="file-data">([^<]*)</script>|, page.resp_body)
+
+        [_, version] = attr.("version")
+        [_, mark] = attr.("page")
+        write = page.resp_body =~ " data-write"
+        assert page.resp_body =~ "readonly" != write
+
+        %{
+          page: page,
+          id: id,
+          data: Base.decode64!(data),
+          encoding: encoding,
+          write: write,
+          version: version,
+          mark: mark
+        }
+      else
+        _ -> page
+      end
+    end
+
+    defp file_save(session, %{id: id, version: version, mark: mark}, data, headers \\ []) do
+      [_, csrf] = Regex.run(~r/name="_csrf_token" value="([^"]+)"/, session.resp_body)
+
+      [
+        {"content-type", "application/octet-stream"},
+        {"x-csrf-token", csrf},
+        {"file-id", id},
+        {"file-version", to_string(version)},
+        {"file-page", mark}
+      ]
+      |> Map.new()
+      |> Map.merge(Map.new(headers))
+      |> Enum.reduce(conn(:post, url("/drive/content"), data) |> recycle_cookies(session), fn
+        {_, nil}, c -> c
+        {k, v}, c -> put_req_header(c, k, v)
+      end)
+      |> Router.call([])
+      |> then(&{&1.status, if(&1.resp_body =~ ~r/^\{/, do: Jason.decode!(&1.resp_body))})
+    end
+
+    @tag :drive_qa
+    test "Markdown and text open on a page of their own, byte by byte", ctx do
+      alias PerimetrDrive, as: D
+      {admin, worker, reader, %{"root" => root} = grant} = shared_folder(ctx, ["1"])
+      {:ok, owner} = PerimetrBase.Drive.context(get_session(worker, "sid"))
+      d = PerimetrBase.Drive.handle()
+      up = fn name, data -> elem(D.upload(d, owner.session, root, name, data), 1).id end
+      text = <<0xFEFF::utf8, "# Привет\r\n</script><script>alert(1)</script>\rend\n">>
+      id = up.("Заметка & Co.MD", text)
+      txt = up.("empty.txt", "")
+      bin = up.("a.bin", "x")
+
+      folder = get("/drive?folder=" <> root, worker).resp_body
+      for i <- [id, txt], do: assert(folder =~ ~s(<a class="button" href="/drive/open?id=#{i}">))
+      refute folder =~ "/drive/open?id=" <> bin
+      # The download stays where it was.
+      assert folder =~ ~s(<a href="/drive/download?id=#{id}" download>)
+
+      assert %{data: ^text, encoding: "utf-8", write: true, version: "1", page: page} =
+               file_page(worker, id)
+
+      assert get_resp_header(page, "cache-control") == ["private, no-store"]
+      [policy] = get_resp_header(page, "content-security-policy")
+      assert policy =~ "default-src 'none'" and policy =~ "connect-src 'self'"
+      refute policy =~ "img-src"
+      refute policy =~ "unsafe"
+      assert page.resp_body =~ "Заметка &amp; Co.MD"
+      refute page.resp_body =~ "alert(1)"
+      assert page.resp_body =~ ~s(id="file-preview")
+      assert %{data: "", write: true, page: page} = file_page(worker, txt)
+      refute page.resp_body =~ ~s(id="file-preview")
+
+      # Another encoding is only read, and the reason is there.
+      old = up.("old.txt", <<0xCF, 0xF0, 0xE8>>)
+      wide = up.("wide.md", <<0xFF, 0xFE, ?a, 0>>)
+      assert %{encoding: "windows-1251", write: false, page: page} = file_page(worker, old)
+      assert page.resp_body =~ "не в кодировке UTF-8"
+      assert %{encoding: "utf-16le", write: false} = file_page(worker, wide)
+
+      # The limit, in a file that has several blocks.
+      dav = dav_client(worker, root)
+      full = :binary.copy("я", 1_048_576)
+
+      [most, more] =
+        for {name, data} <- [{"most.md", full}, {"more.md", full <> "x"}] do
+          put = dav.("PUT", name, data, [{"content-length", to_string(byte_size(data))}])
+          [_, id] = Regex.run(~r/^"([0-9a-f]{32})-1"$/, hd(get_resp_header(put, "etag")))
+          id
+        end
+
+      assert %{data: ^full, write: true} = file_page(worker, most)
+      large = get("/drive/open?id=" <> more, worker)
+      assert large.status == 200
+      assert large.resp_body =~ "больше 2 МБ"
+      assert large.resp_body =~ "/drive/download?id=" <> more
+      refute large.resp_body =~ "<textarea"
+
+      # Nobody else, nothing else.
+      for {i, status} <- [{bin, 422}, {root, 404}, {"bad", 404}, {String.duplicate("0", 32), 404}],
+          do: assert(get("/drive/open?id=" <> i, worker).status == status)
+
+      assert get("/drive/open", worker).status == 404
+      assert get("/drive/open?id=" <> id, admin).status == 403
+      assert get("/drive/open?id=" <> id).status == 403
+
+      save(worker, "/drive/grant", %{grant | "role" => "read"})
+      assert %{data: ^text, write: false, page: page} = file_page(reader, id)
+      assert page.resp_body =~ "права на изменение нет"
+
+      for {code, _} <- PerimetrBase.Locale.languages() do
+        back = %{"locale" => code, "return_to" => "/drive/open?id=" <> id}
+        pref = post(reader, "/language", back)
+        assert get_resp_header(pref, "location") == ["/drive/open?id=" <> id]
+        page = get("/drive/open?id=" <> id, pref).resp_body
+        assert page =~ localized(code, "file.read_only")
+        assert page =~ ~s(dir="#{if code == "ar", do: "rtl", else: "ltr"}")
+      end
+
+      save(worker, "/drive/revoke", grant)
+      assert get("/drive/open?id=" <> id, reader).status == 404
+    end
+
+    @tag :drive_qa
+    test "a page saves a text as versions, with the rights of this moment", ctx do
+      alias PerimetrDrive, as: D
+      {_, worker, writer, %{"root" => root} = grant} = shared_folder(ctx, ["1"])
+      {:ok, owner} = PerimetrBase.Drive.context(get_session(worker, "sid"))
+      d = PerimetrBase.Drive.handle()
+      {:ok, %{id: id}} = D.upload(d, owner.session, root, "a.md", "one")
+      bytes = fn id, v -> elem(D.download(d, owner.session, id, v), 1).bytes end
+      p = file_page(writer, id)
+
+      assert file_save(writer, p, "two", [{"x-csrf-token", "bad"}]) == {403, nil}
+      assert {422, _} = file_save(writer, p, "two", [{"content-type", "text/plain"}])
+      assert {422, _} = file_save(writer, p, "two", [{"file-page", "x"}])
+
+      for v <- ~w(0 -1 1x 2147483647),
+          do: assert({422, _} = file_save(writer, %{p | version: v}, "two"))
+
+      assert {422, _} = file_save(writer, p, <<0xFF>>)
+      assert {413, _} = file_save(writer, p, :binary.copy("x", 2_097_153))
+      assert {404, _} = file_save(writer, %{p | id: String.duplicate("0", 32)}, "two")
+      assert {200, %{"version" => 1}} = file_save(writer, p, "one")
+      assert bytes.(id, :latest) == "one"
+
+      assert {200, %{"version" => 2} = reply} = file_save(writer, p, "two")
+      refute reply["copy"]
+      # The answer was lost, so the page sends the same again.
+      assert {200, %{"version" => 2}} = file_save(writer, p, "two")
+      big = :binary.copy("я", 1_048_576)
+      assert {200, %{"version" => 3}} = file_save(writer, %{p | version: 2}, big)
+      assert bytes.(id, 2) == "two"
+      assert %{data: ^big, version: "3"} = file_page(writer, id)
+      assert {200, %{"version" => 4}} = file_save(writer, %{p | version: 3}, "")
+
+      # The versions have an author, and the start of the work is a point of return.
+      versions = Jason.decode!(post(writer, "/drive/versions", %{"id" => id}).resp_body)
+      assert versions["point"]["version"] == 1
+      assert [%{"version" => 4, "author" => "person-reader"} | _] = versions["versions"]
+
+      dav = dav_client(worker, root)
+      [lock] = get_resp_header(dav.("LOCK", "a.md", @lockinfo, []), "lock-token")
+      assert {423, %{"error" => _}} = file_save(writer, %{p | version: 4}, "locked")
+      assert dav.("UNLOCK", "a.md", "", [{"lock-token", lock}]).status == 204
+
+      # A page that is already open loses its rights at once.
+      save(worker, "/drive/grant", %{grant | "role" => "read"})
+      assert {403, _} = file_save(writer, %{p | version: 4}, "late")
+      save(worker, "/drive/revoke", grant)
+      assert {404, _} = file_save(writer, %{p | version: 4}, "late")
+      assert bytes.(id, :latest) == ""
+    end
+
+    @tag :drive_qa
+    test "the text of the slower person becomes a copy beside the file", ctx do
+      alias PerimetrDrive, as: D
+      {_, worker, writer, %{"root" => root}} = shared_folder(ctx, ["1"])
+      {:ok, owner} = PerimetrBase.Drive.context(get_session(worker, "sid"))
+      d = PerimetrBase.Drive.handle()
+      {:ok, %{id: id}} = D.upload(d, owner.session, root, "a.md", "one")
+      [a, b] = for who <- [worker, writer], do: file_page(who, id)
+      assert {200, %{"version" => 2}} = file_save(worker, a, "first")
+
+      assert {200, %{"copy" => copy, "name" => name, "version" => 1}} =
+               file_save(writer, b, "second")
+
+      assert name =~ ~r/\Aa_person-reader_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.md\z/
+      # The same once more is the same copy.
+      assert {200, %{"copy" => ^copy}} = file_save(writer, b, "second")
+      assert {:ok, %{bytes: "first", version: 2}} = D.download(d, owner.session, id)
+      assert {:ok, %{bytes: "second", version: 1}} = D.download(d, owner.session, copy)
+      assert {:ok, [_, _]} = D.list(d, owner.session, root)
+
+      # The work goes on in the copy.
+      assert {200, %{"version" => 2}} = file_save(writer, %{b | id: copy, version: 1}, "third")
+      # Both wrote the same: nothing to keep apart.
+      assert {200, %{"version" => 2} = same} = file_save(writer, b, "first")
+      refute same["copy"]
+    end
+
+    @tag :drive_qa
+    test "the many saves of one page are one entry of the history", ctx do
+      alias PerimetrDrive, as: D
+      {_, worker, writer, %{"root" => root}} = shared_folder(ctx, ["1"])
+      {:ok, owner} = PerimetrBase.Drive.context(get_session(worker, "sid"))
+      {:ok, %{id: id}} = D.upload(PerimetrBase.Drive.handle(), owner.session, root, "a.md", "0")
+      [a, b] = for who <- [worker, writer], do: file_page(who, id)
+      for v <- 1..4, do: {200, _} = file_save(worker, %{a | version: v}, "a#{v}")
+      for v <- 5..6, do: {200, _} = file_save(writer, %{b | version: v}, "b#{v}")
+      # One slot of ten minutes for all of them, whenever this runs.
+      Repo.query!("UPDATE audit SET utc='2026-01-01T10:05:00Z' WHERE event LIKE 'drive.page.%'")
+
+      shown = fn ->
+        page = get("/drive/history?id=" <> id, worker).resp_body
+        listed = for [_, v] <- Regex.scan(~r/&amp;version=(\d+)"/, page), do: String.to_integer(v)
+        json = Jason.decode!(post(worker, "/drive/versions", %{"id" => id}).resp_body)
+        assert Enum.sort(for(v <- json["versions"], do: v["version"])) == listed
+        listed
+      end
+
+      assert shown.() == [1, 5, 7]
+      all = get("/drive/history?id=#{id}&all=1", worker).resp_body
+      assert length(Regex.scan(~r/&amp;version=\d+"/, all)) == 7
+      # Ten minutes later is another entry.
+      Repo.query!(
+        "UPDATE audit SET utc='2026-01-01T10:10:00Z' WHERE event LIKE 'drive.page.%' AND target > 3"
+      )
+
+      assert shown.() == [1, 3, 5, 7]
+      # What is not shown can still be brought back.
+      back = %{"id" => id, "source" => "2", "expected" => "7", "confirmed" => "1"}
+      assert Jason.decode!(post(worker, "/drive/rollback", back).resp_body) == %{"version" => 8}
+    end
+
+    @tag :drive_qa
+    test "pictures: view, neighbours, save, and the rights of this moment", ctx do
+      alias PerimetrDrive, as: D
+
+      jpeg = fn text ->
+        <<0xFF, 0xD8, 0xFF, 0xC0, 17::16, 8, 30::16, 40::16, 3, 0::72, 0xFF, 0xDA, 2::16>> <>
+          text <> <<0xFF, 0xD9>>
+      end
+
+      head = <<0x89, "PNG\r\n", 0x1A, "\n", 13::32, "IHDR", 4::32, 3::32, 0::72>>
+      png = head <> <<0::32, "IDAT", 0::32, 0::32, "IEND", 0xAE426082::32>>
+      {admin, worker, reader, %{"root" => root} = grant} = shared_folder(ctx, ["1"])
+      {:ok, owner} = PerimetrBase.Drive.context(get_session(worker, "sid"))
+      d = PerimetrBase.Drive.handle()
+      up = fn name, data -> elem(D.upload(d, owner.session, root, name, data), 1).id end
+
+      [ten, two, one] =
+        for n <- ["IMG_10.JPG", "img_2.jpeg", "img_1.png"],
+            do: up.(n, if(n =~ "png", do: png, else: jpeg.(n)))
+
+      for i <- 1..60, do: up.("other #{i}.txt", "x")
+      fake = up.("z.png", "<svg onload=alert(1)>")
+      open = fn who, id -> get("/drive/open?id=" <> id, who) end
+      show = fn who, id, v -> get("/drive/content?id=#{id}&version=#{v}", who) end
+
+      assert get("/drive?q=img_", worker).resp_body =~
+               ~s(<a class="button" href="/drive/open?id=#{two}">)
+
+      page = open.(worker, two)
+      assert page.status == 200
+      [policy] = get_resp_header(page, "content-security-policy")
+      assert String.ends_with?(policy, "; img-src 'self'")
+      refute policy =~ "unsafe" or policy =~ "data:" or policy =~ "blob:"
+      assert page.resp_body =~ ~s(src="/drive/content?id=#{two}&amp;version=1")
+      assert page.resp_body =~ ~s(data-type="image/jpeg")
+      assert page.resp_body =~ ~s(data-tool="save")
+      # By name, and numbers as numbers.
+      assert page.resp_body =~ ~s(rel="prev" href="/drive/open?id=#{one}")
+      assert page.resp_body =~ ~s(rel="next" href="/drive/open?id=#{ten}")
+      refute open.(worker, one).resp_body =~ ~s(rel="prev")
+      rtl = get("/drive/open?id=" <> two, post(worker, "/language", %{"locale" => "ar"}))
+      assert rtl.resp_body =~ ~r/rel="prev"[^>]*>→</
+
+      shown = show.(worker, two, 1)
+      assert {shown.status, shown.resp_body} == {200, jpeg.("img_2.jpeg")}
+      assert get_resp_header(shown, "content-type") == ["image/jpeg"]
+      assert get_resp_header(shown, "cache-control") == ["private, no-store"]
+      assert get_resp_header(shown, "x-content-type-options") == ["nosniff"]
+      assert hd(get_resp_header(show.(worker, one, 1), "content-type")) == "image/png"
+
+      # The name promises a picture, the content is none.
+      assert open.(worker, fake).resp_body =~ "не картинка"
+      refute open.(worker, fake).resp_body =~ "<img"
+      text = up.("a.txt", "x")
+
+      for {id, v, status} <- [
+            {fake, 1, 422},
+            {text, 1, 422},
+            {two, 2, 404},
+            {two, 0, 422},
+            {two, "x", 422},
+            {root, 1, 404}
+          ],
+          do: assert(show.(worker, id, v).status == status)
+
+      assert show.(admin, two, 1).status == 403
+      assert get("/drive/content?id=#{two}&version=1").status == 403
+
+      # A save is a version of its own, also right after another one.
+      mark = String.duplicate("a", 32)
+      p = %{id: two, version: 1, mark: mark}
+
+      for bad <- [jpeg.("x") <> "x", binary_part(png, 0, 40), "x", ""],
+          do: assert({422, _} = file_save(worker, p, bad))
+
+      assert {200, %{"version" => 2}} = file_save(worker, p, jpeg.("new"))
+      assert {200, %{"version" => 3}} = file_save(worker, %{p | version: 2}, png)
+      history = get("/drive/history?id=" <> two, worker).resp_body
+      assert length(Regex.scan(~r/&amp;version=\d+"/, history)) == 3
+      assert get_resp_header(show.(worker, two, 3), "content-type") == ["image/png"]
+      assert {200, %{"copy" => copy}} = file_save(reader, p, jpeg.("late"))
+      assert show.(reader, copy, 1).resp_body == jpeg.("late")
+
+      # The original comes back byte by byte.
+      back = %{"id" => two, "source" => "1", "expected" => "3", "confirmed" => "1"}
+      assert %{"version" => 4} = Jason.decode!(post(worker, "/drive/rollback", back).resp_body)
+      assert show.(worker, two, 4).resp_body == jpeg.("img_2.jpeg")
+
+      save(worker, "/drive/grant", %{grant | "role" => "read"})
+      page = open.(reader, two).resp_body
+      assert page =~ ~s(data-tool="in") and page =~ "права на изменение нет"
+      refute page =~ ~s(data-tool="save") or page =~ " data-write"
+      assert {403, %{"error" => "Только чтение" <> _}} = file_save(reader, %{p | version: 4}, png)
+      assert show.(reader, two, 4).status == 200
+      save(worker, "/drive/revoke", grant)
+      for c <- [open.(reader, two), show.(reader, two, 4)], do: assert(c.status == 404)
+      assert {404, _} = file_save(reader, %{p | version: 4}, png)
     end
 
     @tag :drive_qa
@@ -2553,9 +2910,13 @@ defmodule PerimetrBase.PilotTest do
       assert rpc.("check", cap, %{}) == info
       assert rpc.("open", cap, %{}) == Map.put(info, "data", Base.encode64(old))
 
-      view = docs_cap(worker, pdf, 1)
-      assert %{"edit" => false, "data" => "JVBERi0="} = rpc.("open", view, %{})
-      assert rpc.("save", view, save.(1, new)) == error.("forbidden")
+      # Each type is saved with its own signature only.
+      paper = docs_cap(worker, pdf, 1)
+      assert %{"edit" => true, "data" => "JVBERi0="} = rpc.("open", paper, %{})
+      assert rpc.("save", paper, save.(1, new)) == error.("unsupported")
+      assert rpc.("save", cap, save.(1, "%PDF-1")) == error.("unsupported")
+      assert rpc.("save", paper, save.(1, "%PDF-1")) == %{"ok" => true, "version" => 2}
+      assert {:ok, %{bytes: "%PDF-1"}} = D.download(d, owner.session, pdf.id, 2)
 
       [lock] = get_resp_header(dav.("LOCK", "word.docx", @lockinfo, []), "lock-token")
       for c <- [cap, owner_cap], do: assert(rpc.("save", c, save.(1, new)) == error.("locked"))
@@ -2572,12 +2933,100 @@ defmodule PerimetrBase.PilotTest do
       assert {:ok, %{bytes: ^last}} = D.download(d, owner.session, file.id, :latest)
 
       assert [%{"actor" => 3, "target" => 2}, %{"actor" => 2, "target" => 3}] =
-               rows("SELECT actor,target FROM audit WHERE event LIKE 'drive.edit.%' ORDER BY id")
+               rows(
+                 "SELECT actor,target FROM audit WHERE event LIKE 'drive.edit.%.#{file.id}' ORDER BY id"
+               )
 
       # A version from outside the editor invalidates every open capability.
       assert {:ok, %{version: 4}} = D.upload_version(d, owner.session, file.id, 3, new)
       for op <- ~w(open check), do: assert(rpc.(op, cap, %{}) == error.("conflict"))
       assert rpc.("save", owner_cap, save.(4, last)) == error.("conflict")
+    end
+
+    @tag :drive_qa
+    test "DocsAPI makes one new file from a version of an old format", ctx do
+      alias PerimetrBase.{Drive, DriveDocs}
+      alias PerimetrDrive, as: D
+      rpc = enable_docs(ctx)
+      {_, worker, writer, %{"root" => root} = grant} = shared_folder(ctx, ["1"])
+      {:ok, owner} = Drive.context(get_session(worker, "sid"))
+      d = Drive.handle()
+      {:ok, old} = D.upload(d, owner.session, root, "Отчёт.doc", "old")
+      new = <<"PK", 3, 4, "new">>
+      error = &%{"ok" => false, "error" => &1}
+      convert = &rpc.("convert", &1, %{"data" => Base.encode64(new)})
+      names = fn -> for {:ok, l} <- [D.list(d, owner.session, root)], n <- l, do: n.name end
+
+      # Opening it is reading. Nothing is made by that.
+      cap = docs_cap(writer, old, 1)
+      other = docs_cap(worker, old, 1)
+      assert %{"edit" => false} = rpc.("check", cap, %{})
+
+      assert rpc.("save", cap, %{"expected" => 1, "data" => Base.encode64(new)}) ==
+               error.("forbidden")
+
+      assert rpc.("converted", cap, %{}) == %{"ok" => true, "write" => true, "copy" => nil}
+      assert rpc.("follow", cap, %{}) == error.("not_found")
+      assert rpc.("convert", cap, %{"data" => Base.encode64("%PDF-")}) == error.("unsupported")
+      assert names.() == ["Отчёт.doc"]
+
+      # Both people at once get the same file.
+      [a, b] =
+        [cap, other] |> Enum.map(&Task.async(fn -> convert.(&1) end)) |> Task.await_many(30_000)
+
+      assert %{"ok" => true, "name" => "Отчёт.docx", "id" => id} = a
+      assert %{"id" => ^id} = b
+      assert Enum.sort([a["made"], b["made"]]) == [false, true]
+      assert Enum.sort(names.()) == ["Отчёт.doc", "Отчёт.docx"]
+      copy = %{"id" => id, "name" => "Отчёт.docx"}
+      assert rpc.("converted", cap, %{}) == %{"ok" => true, "write" => true, "copy" => copy}
+      assert %{"ok" => true, "cap" => next} = rpc.("follow", cap, %{})
+      assert %{"edit" => true, "id" => ^id, "user" => "3"} = rpc.("check", next, %{})
+      assert {:ok, %{bytes: ^new}} = D.download(d, owner.session, id)
+      assert {:ok, %{version: 1, bytes: "old"}} = D.download(d, owner.session, old.id)
+      maker = if a["made"], do: 3, else: 2
+
+      assert [%{"actor" => ^maker}] =
+               rows("SELECT actor FROM audit WHERE event LIKE 'drive.edit.%.#{id}'")
+
+      # The rights to it are those of the folder, no more.
+      assert {:ok, {%{root_id: ^root}, :write}} =
+               D.rights(d, elem(Drive.context(get_session(writer, "sid")), 1).session, id)
+
+      # Other formats have no such way.
+      for op <- ~w(converted follow), do: assert(rpc.(op, next, %{}) == error.("conflict"))
+      assert convert.(next) == error.("conflict")
+
+      # A deleted file is made again, and a taken name stays with its file.
+      assert {:ok, _} = D.trash(d, owner.session, id, 1)
+      assert %{"copy" => nil} = rpc.("converted", cap, %{})
+      {:ok, taken} = D.upload(d, owner.session, root, "отчёт.DOCX", "taken")
+
+      assert %{"made" => true, "name" => "Отчёт_person-reader_" <> _, "id" => second} =
+               convert.(cap)
+
+      assert {:ok, %{version: 1, bytes: "taken"}} = D.download(d, owner.session, taken.id)
+
+      # The new version of the old file has no copy yet, the old grant is stale.
+      {:ok, _} = D.upload_version(d, owner.session, old.id, 1, "newer")
+      assert convert.(cap) == error.("conflict")
+      cap = docs_cap(writer, old, 2)
+      assert %{"copy" => nil} = rpc.("converted", cap, %{})
+      assert %{"made" => true, "id" => third} = convert.(cap)
+      refute third in [id, second]
+
+      # A reader sees the old file and learns that nothing can be made. A right that
+      # is lost after the check is missing in the publication.
+      {:ok, _} = D.trash(d, owner.session, third, 1)
+      save(worker, "/drive/grant", %{grant | "role" => "read"})
+      assert rpc.("converted", cap, %{}) == %{"ok" => true, "write" => false, "copy" => nil}
+      before = names.()
+      assert convert.(cap) == error.("forbidden")
+      save(worker, "/drive/revoke", grant)
+      assert convert.(cap) == error.("not_found")
+      assert rpc.("converted", cap, %{}) == error.("not_found")
+      assert names.() == before
+      assert DriveDocs.call(:origin, cap) == {:error, :invalid_input}
     end
 
     @tag :drive_qa
@@ -2698,9 +3147,19 @@ defmodule PerimetrBase.PilotTest do
       assert {:ok, %{version: 3, bytes: ^small}} = D.download(d, owner.session, id)
 
       {:ok, pdf} = D.upload(d, owner.session, root, "a.pdf", "%PDF-")
-      view = docs_cap(worker, pdf, 1)
-      assert %{"ok" => true, "data" => "JVBERi0="} = rpc.("read", view, %{"offset" => 0})
+      paper = docs_cap(worker, pdf, 1)
+      assert %{"ok" => true, "data" => "JVBERi0="} = rpc.("read", paper, %{"offset" => 0})
+      start = %{"expected" => 1, "total" => byte_size(small)}
+      assert %{"upload" => upload} = rpc.("begin", paper, start)
+      data = %{"upload" => upload, "offset" => 0, "data" => Base.encode64(small)}
+      assert rpc.("chunk", paper, data) == error.("unsupported")
 
+      assert %{"ok" => true} =
+               rpc.("chunk", paper, %{data | "data" => Base.encode64("%PDF-news")})
+
+      save(worker, "/drive/grant", %{grant | "role" => "read"})
+      view = docs_cap(writer, pdf, 1)
+      assert %{"edit" => false} = rpc.("check", view, %{})
       assert rpc.("begin", view, %{"expected" => 1, "total" => 4}) == error.("forbidden")
     end
 
@@ -2916,7 +3375,6 @@ defmodule PerimetrBase.PilotTest do
 
       cap = docs_cap(worker, file, 1)
       stop_supervised!(PerimetrBase)
-      refute File.exists?(Path.join(ctx.dir, "docs.port"))
       boot(ctx)
       assert rpc.("check", cap, %{}) == error.("forbidden")
       {:ok, owner} = Drive.context(get_session(sign_in("worker", ctx.pass), "sid"))
@@ -4165,7 +4623,7 @@ defmodule PerimetrBase.PilotTest do
 
       for {key, bads} <- [
             {"request_id", [random() <> "0", random() <> "\n", String.duplicate("A", 64)]},
-            {"original_name", ["word", "word.pdf" | paths]},
+            {"original_name", ["word", "word.odt" | paths]},
             {"original_upload", ["u", String.duplicate("A", 32), random()]},
             {"expected", [0, -1, "1", 1.0]},
             {"total", [0, "4"]},

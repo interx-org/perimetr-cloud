@@ -158,7 +158,7 @@ defmodule PerimetrDrive.PathTest do
     assert {:ok, %{bytes: <<0, 255>>}} = D.path(d, "qa-one", r, ["x"], :get)
   end
 
-  test "a large folder is listed whole, up to a fixed ceiling", %{d: d, root: r} do
+  test "a large folder is listed whole and takes no entry beyond the limit", %{d: d, root: r} do
     put = fn n -> {:ok, _} = D.upload(d, "qa-one", r, "f#{n}", "") end
     Enum.each(1..1201, put)
     assert {:ok, [_ | children]} = D.path(d, "qa-one", r, [], :children)
@@ -166,8 +166,8 @@ defmodule PerimetrDrive.PathTest do
     Enum.each(1202..2000, put)
     assert {:ok, list} = D.path(d, "qa-one", r, [], :children)
     assert length(list) == 2001
-    put.(2001)
-    assert {:error, :too_many} = D.path(d, "qa-one", r, [], :children)
+    assert {:error, :too_many} = D.upload(d, "qa-one", r, "f2001", "")
+    assert {:ok, ^list} = D.path(d, "qa-one", r, [], :children)
   end
 
   test "a published file can keep the date it had elsewhere", %{d: d, root: r} do

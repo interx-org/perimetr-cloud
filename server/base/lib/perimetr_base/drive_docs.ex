@@ -1,49 +1,86 @@
 defmodule PerimetrBase.DriveDocs do
   @moduledoc false
-  # Private RPC for the document gateway. Capabilities stay in this process.
+  # The Drive side of open documents. Capabilities stay in this process.
   # Every call reauthorizes the browser session that received the capability.
   use GenServer
+  require Logger
 
-  alias PerimetrBase.{DataFiles, Drive, DriveEditor, DriveRecovery}
+  alias PerimetrBase.{Drive, DriveEditor, DriveRecovery}
   alias PerimetrBase.{Locale, Password, RuntimeConfig}
+  alias PerimetrCloud.Office.Legacy
   alias PerimetrDrive, as: D
 
-  # One block. Base64 of a full block fits in a frame.
+  # One block.
   @limit 1_048_576
-  @frame 2_000_000
   # Idle seconds. Every successful call renews the capability.
   @ttl 1200
   @sweep 60_000
   @per_user 50
   # Recovery requests remembered by one capability. None is ever forgotten.
   @receipts 64
-  @acceptors 8
-  @errors ~w(not_found forbidden unauthorized conflict locked too_large unsupported
-             invalid_input busy already_exists)a
   @recovery ~w(recovery_begin recovery_chunk recovery_finish)a
   # A restart begins on the exact current file, so it is not in @recovery.
   @writes ~w(opened save begin chunk finish abandon outcome restart_begin)a ++ @recovery
 
   def config!(get \\ &System.get_env/1) do
-    case {get.("CLOUD_DOCS_KEY"), get.("CLOUD_DOCS_ORIGIN")} do
-      {nil, nil} ->
-        nil
-
-      {key, origin} ->
-        with true <- is_binary(key) and Regex.match?(~r/\A[0-9a-fA-F]{64}\z/, key),
-             true <- is_binary(origin),
-             [_, host, port] <-
-               Regex.run(~r/\Ahttps:\/\/([0-9.]{7,15}):([1-9][0-9]{0,4})\z/, origin),
-             true <- String.to_integer(port) <= 65535 do
-          RuntimeConfig.private!(host)
-          %{key: key, origin: origin}
-        else
-          _ -> raise ArgumentError, "invalid CLOUD_DOCS_KEY or CLOUD_DOCS_ORIGIN"
-        end
+    if origin = get.("CLOUD_DOCS_ORIGIN") do
+      with [_, host, port] <-
+             Regex.run(~r/\Ahttps:\/\/([0-9.]{7,15}):([1-9][0-9]{0,4})\z/, origin),
+           true <- String.to_integer(port) <= 65535 do
+        RuntimeConfig.private!(host)
+        %{origin: origin}
+      else
+        _ -> raise ArgumentError, "invalid CLOUD_DOCS_ORIGIN"
+      end
     end
   end
 
-  def start_link(dir), do: GenServer.start_link(__MODULE__, dir, name: __MODULE__)
+  def start_link(_), do: GenServer.start_link(__MODULE__, [], name: __MODULE__)
+
+  # One operation with a capability. Answers {:ok, map} or {:error, reason}. A
+  # caller that times out does not know whether a publication was committed.
+  def call(op, cap, fields \\ %{})
+
+  def call(op, cap, fields) when op in [:convert, :follow] and is_binary(cap) do
+    with {:ok, origin} <- GenServer.call(__MODULE__, {:origin, cap}, 60_000),
+         do: beside(op, origin, fields)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  def call(op, cap, fields) do
+    with {:ok, request} <- parse(Map.merge(fields, %{op: op, cap: cap})) do
+      try do
+        GenServer.call(__MODULE__, {:rpc, request}, 60_000)
+      catch
+        :exit, _ -> {:error, :unavailable}
+      end
+    end
+  end
+
+  # A file of the new format beside one of an old format. The large work happens in
+  # the calling process, under the same checks in every transaction.
+  defp beside(:convert, origin, %{data: <<"PK", 3, 4, _::binary>> = data}),
+    do: DriveRecovery.convert(origin.session, origin.file, Legacy.new(ext(origin)), data)
+
+  defp beside(:convert, _, _), do: {:error, :unsupported}
+
+  # A grant for that file, for the same person.
+  defp beside(:follow, %{session: session, file: file, sid: sid, lang: lang}, _) do
+    with {:ok, %{session: ^session} = ctx} <- Drive.context(sid),
+         {:ok, %{copy: %{id: id}}} <- DriveRecovery.converted(session, file),
+         {:ok, {%{version: version}, _}} <- D.rights(Drive.handle(), session, id),
+         {:ok, cap} <- Locale.with_locale({lang, lang}, fn -> issue(ctx, id, version) end) do
+      {:ok, %{cap: cap}}
+    else
+      {:ok, %{copy: nil}} -> {:error, :not_found}
+      {:error, _} = error -> error
+      _ -> {:error, :forbidden}
+    end
+  end
+
+  defp ext(%{file: %{name: name}}),
+    do: name |> Path.extname() |> String.trim_leading(".") |> String.downcase(:ascii)
 
   # Nil unless the service is running.
   def origin do
@@ -54,8 +91,9 @@ defmodule PerimetrBase.DriveDocs do
 
   def mode(name) do
     case String.downcase(Path.extname(name), :ascii) do
-      ext when ext in [".docx", ".xlsx", ".pptx"] -> :edit
-      ".pdf" -> :view
+      ext when ext in [".docx", ".xlsx", ".pptx", ".pdf"] -> :edit
+      # The engine cannot write these.
+      ext when ext in [".doc", ".xls", ".ppt"] -> :view
       _ -> nil
     end
   end
@@ -69,7 +107,8 @@ defmodule PerimetrBase.DriveDocs do
          {:head, ^version} <- {:head, file.version},
          {:ok, %{size: size}} <- D.open_file(d, ctx.session, id, version),
          :ok <- size(size) do
-      [_, _, sid] = String.split(ctx.session, ":", parts: 3)
+      [kind, _, sid] = String.split(ctx.session, ":", parts: 3)
+      sid = if kind == "app", do: {:app, sid}, else: sid
 
       GenServer.call(
         __MODULE__,
@@ -120,29 +159,12 @@ defmodule PerimetrBase.DriveDocs do
   defp size(n), do: if(n > D.max_size(), do: {:error, :too_large}, else: :ok)
 
   @impl true
-  def init(dir) do
-    # Read the key here. Supervisor reports print child arguments.
-    %{key: key, origin: origin} = config!()
-    Process.flag(:trap_exit, true)
-
-    {:ok, socket} =
-      :gen_tcp.listen(0, [
-        :binary,
-        ip: {127, 0, 0, 1},
-        packet: 4,
-        packet_size: @frame,
-        active: false,
-        send_timeout: 5000,
-        send_timeout_close: true
-      ])
-
-    {:ok, port} = :inet.port(socket)
+  def init(_) do
+    %{origin: origin} = config!()
     :ets.new(__MODULE__, [:named_table, :protected, read_concurrency: true])
     :ets.insert(__MODULE__, {:origin, origin})
-    for _ <- 1..@acceptors, do: spawn_link(fn -> accept(socket, key) end)
-    DataFiles.publish_port!(dir, port)
     Process.send_after(self(), :sweep, @sweep)
-    {:ok, %{dir: dir, caps: %{}}}
+    {:ok, %{caps: %{}}}
   end
 
   # Database work runs here one call at a time. A check can therefore never
@@ -179,6 +201,24 @@ defmodule PerimetrBase.DriveDocs do
     {:reply, reply, state}
   end
 
+  # Who asks for a new file, and beside which one. Only for `beside/3`.
+  def handle_call({:origin, cap}, _, state) do
+    key = Password.digest(cap)
+
+    reply =
+      try do
+        with {:ok, entry} <- fetch(live(state.caps), key),
+             {:ok, _, _} <- authorize(:origin, entry),
+             do: if(mode(entry.file.name) == :view, do: {:ok, entry}, else: {:error, :conflict})
+      catch
+        _, _ -> {:error, :unavailable}
+      end
+
+    if match?({:ok, _}, reply),
+      do: {:reply, reply, put_in(state.caps[key].expires, now() + @ttl)},
+      else: {:reply, reply, state}
+  end
+
   def handle_call({:rpc, request}, _, state) do
     {reply, caps} =
       try do
@@ -191,17 +231,12 @@ defmodule PerimetrBase.DriveDocs do
   end
 
   @impl true
-  def handle_info({:EXIT, _, _}, state), do: {:stop, {:shutdown, :listener}, state}
-
   def handle_info(:sweep, state) do
     Process.send_after(self(), :sweep, @sweep)
     {:noreply, %{state | caps: live(state.caps)}}
   end
 
   def handle_info(_, state), do: {:noreply, state}
-
-  @impl true
-  def terminate(_, state), do: File.rm(DataFiles.port_path(state.dir))
 
   @impl true
   def format_status(status) do
@@ -235,6 +270,7 @@ defmodule PerimetrBase.DriveDocs do
     with {:ok, entry} <- fetch(caps, key),
          {:ok, user, edit} <- authorize(elem(request, 0), entry),
          :ok <- permit(elem(request, 0), edit),
+         :ok <- content(request, entry.file.name),
          {{:ok, _} = reply, caps} <- act(request, entry, user, edit, key, caps) do
       {reply, put_in(caps[key].expires, now() + @ttl)}
     else
@@ -246,6 +282,23 @@ defmodule PerimetrBase.DriveDocs do
 
   defp permit(op, false) when op in @writes, do: {:error, :forbidden}
   defp permit(_, _), do: :ok
+
+  # The first block must be of the type that the name of the file says.
+  defp content(request, name) do
+    first =
+      case request do
+        {:save, _, _, data} -> data
+        {:chunk, _, _, 0, data} -> data
+        {:recovery_chunk, _, _, 0, data, _} -> data
+        _ -> nil
+      end
+
+    pdf = String.downcase(Path.extname(name), :ascii) == ".pdf"
+
+    if first == nil or String.starts_with?(first, "%PDF-") == pdf,
+      do: :ok,
+      else: {:error, :unsupported}
+  end
 
   defp fetch(caps, key) do
     now = now()
@@ -578,6 +631,12 @@ defmodule PerimetrBase.DriveDocs do
   defp act(request, _, _, _, _, caps) when elem(request, 0) in @writes,
     do: {{:error, :conflict}, caps}
 
+  defp act({:converted, _}, %{file: file} = entry, _, _, _, caps) do
+    if mode(file.name) == :view,
+      do: {DriveRecovery.converted(entry.session, file), caps},
+      else: {{:error, :conflict}, caps}
+  end
+
   # A read may stop early at a block boundary. The caller continues from there.
   defp act({:read, _, offset}, %{file: file} = entry, _, _, _, caps) do
     reply =
@@ -590,7 +649,7 @@ defmodule PerimetrBase.DriveDocs do
                offset,
                D.block_size()
              ),
-           do: {:ok, %{data: Base.encode64(bytes)}}
+           do: {:ok, %{data: bytes}}
 
     {reply, caps}
   end
@@ -610,7 +669,7 @@ defmodule PerimetrBase.DriveDocs do
       case op do
         :open ->
           with {:ok, bytes} <- DriveEditor.read(entry.session, file),
-               do: {:ok, Map.put(info, :data, Base.encode64(bytes))}
+               do: {:ok, Map.put(info, :data, bytes)}
 
         :info ->
           with {:ok, %{size: size}} <-
@@ -808,6 +867,10 @@ defmodule PerimetrBase.DriveDocs do
   # head and need no recovery, unless it had staged edits of another one. Other
   # editors may still hold edits of an older one.
   defp advance({:ok, new}, old, key, caps) do
+    # `mode/1` has checked the extension. Nothing else of the name is told.
+    ext = new.name |> Path.extname() |> String.trim_leading(".") |> String.downcase(:ascii)
+    Logger.notice("Docs: document saved, #{ext}, version #{new.version}")
+
     caps =
       Map.new(caps, fn
         {key, %{file: ^old} = e} -> {key, %{e | file: new, upload: nil}}
@@ -834,54 +897,12 @@ defmodule PerimetrBase.DriveDocs do
     end)
   end
 
-  # Acceptors catch everything, so a request never reaches a crash report.
-  defp accept(socket, key) do
-    case :gen_tcp.accept(socket) do
-      {:ok, client} ->
-        serve(client, key)
-        accept(socket, key)
-
-      {:error, :closed} ->
-        :ok
-
-      _ ->
-        Process.sleep(100)
-        accept(socket, key)
-    end
-  end
-
-  defp serve(client, key) do
-    reply =
-      try do
-        with {:ok, packet} <- :gen_tcp.recv(client, 0, 10_000),
-             {:ok, request} <- decode(packet, key),
-             do: GenServer.call(__MODULE__, {:rpc, request}, 60_000)
-      catch
-        _, _ -> {:error, :unavailable}
-      end
-
-    :gen_tcp.send(client, encode(reply))
-  catch
-    _, _ -> :ok
-  after
-    :gen_tcp.close(client)
-  end
-
-  defp decode(packet, key) do
-    with {:ok, %{"key" => given} = request} when is_binary(given) <- Jason.decode(packet),
-         true <- Plug.Crypto.secure_compare(given, key) do
-      parse(request)
-    else
-      _ -> {:error, :forbidden}
-    end
-  end
-
   # Only finish and recovery check a peer. Any other operation refuses one, never
   # ignores it. Recovery requests always carry the field, nil for a single author.
-  defp parse(%{"op" => op, "peer" => peer} = params)
-       when op in ~w(finish restart_begin recovery_begin recovery_chunk recovery_finish) do
+  defp parse(%{op: op, peer: peer} = params)
+       when op in ~w(finish restart_begin recovery_begin recovery_chunk recovery_finish)a do
     with true <- is_binary(peer) and Regex.match?(~r/\A[A-Za-z0-9_-]{43}\z/, peer),
-         {:ok, request} <- parse(Map.delete(params, "peer")) do
+         {:ok, request} <- parse(Map.delete(params, :peer)) do
       case request do
         {:finish, cap, upload, version, total} ->
           {:ok, {:finish, cap, upload, version, total, peer}}
@@ -895,35 +916,35 @@ defmodule PerimetrBase.DriveDocs do
     end
   end
 
-  defp parse(%{"peer" => _}), do: {:error, :invalid_input}
+  defp parse(%{peer: _}), do: {:error, :invalid_input}
 
-  defp parse(%{"op" => "open", "cap" => cap}) when is_binary(cap), do: {:ok, {:open, cap}}
-  defp parse(%{"op" => "check", "cap" => cap}) when is_binary(cap), do: {:ok, {:check, cap}}
-  defp parse(%{"op" => "opened", "cap" => cap}) when is_binary(cap), do: {:ok, {:opened, cap}}
+  defp parse(%{op: :open, cap: cap}) when is_binary(cap), do: {:ok, {:open, cap}}
+  defp parse(%{op: :check, cap: cap}) when is_binary(cap), do: {:ok, {:check, cap}}
+  defp parse(%{op: :opened, cap: cap}) when is_binary(cap), do: {:ok, {:opened, cap}}
+  defp parse(%{op: :converted, cap: cap}) when is_binary(cap), do: {:ok, {:converted, cap}}
 
-  defp parse(%{"op" => "release", "cap" => cap}) when is_binary(cap) and byte_size(cap) == 43,
+  defp parse(%{op: :release, cap: cap}) when is_binary(cap) and byte_size(cap) == 43,
     do: {:ok, {:release, cap}}
 
-  defp parse(%{"op" => "info", "cap" => cap}) when is_binary(cap), do: {:ok, {:info, cap}}
+  defp parse(%{op: :info, cap: cap}) when is_binary(cap), do: {:ok, {:info, cap}}
 
-  defp parse(%{"op" => "read", "cap" => cap, "offset" => offset})
+  defp parse(%{op: :read, cap: cap, offset: offset})
        when is_binary(cap) and is_integer(offset) and offset >= 0,
        do: {:ok, {:read, cap, offset}}
 
-  defp parse(%{"op" => "save", "cap" => cap, "expected" => version, "data" => data})
+  defp parse(%{op: :save, cap: cap, expected: version, data: data})
        when is_binary(cap) and is_integer(version) and is_binary(data) do
     with {:ok, bytes} <- block(data, 0), do: {:ok, {:save, cap, version, bytes}}
   end
 
-  # The copy keeps a stored request from holding on to its whole frame.
-  defp parse(%{"op" => "recovery_begin", "request_id" => request} = params) do
-    upload = Map.get(params, "original_upload")
-    rest = Map.drop(params, ["request_id", "original_upload"])
+  defp parse(%{op: :recovery_begin, request_id: request} = params) do
+    upload = Map.get(params, :original_upload)
+    rest = Map.drop(params, [:request_id, :original_upload])
 
     with true <- is_binary(request) and Regex.match?(~r/\A[0-9a-f]{64}\z/, request),
-         true <- not is_map_key(params, "original_upload") or D.Input.node_id?(upload),
+         true <- not is_map_key(params, :original_upload) or D.Input.node_id?(upload),
          {:ok, {op, cap, version, total, nil, nil}} <- parse(rest) do
-      request = %{id: :binary.copy(request), upload: upload && :binary.copy(upload)}
+      request = %{id: request, upload: upload}
       {:ok, {op, cap, version, total, request, nil}}
     else
       _ -> {:error, :invalid_input}
@@ -931,32 +952,32 @@ defmodule PerimetrBase.DriveDocs do
   end
 
   # Only a request leaves the receipt and marker that refuse a named upload.
-  defp parse(%{"op" => "recovery_begin", "original_upload" => _}), do: {:error, :invalid_input}
+  defp parse(%{op: :recovery_begin, original_upload: _}), do: {:error, :invalid_input}
 
   # The name becomes part of a new file name. Only a plain stored name of an
   # editable type is accepted, never a path or a name that Drive would change.
   defp parse(
          %{
-           "op" => "restart_begin",
-           "cap" => cap,
-           "expected" => version,
-           "original_name" => name,
-           "total" => total,
-           "request_id" => request
+           op: :restart_begin,
+           cap: cap,
+           expected: version,
+           original_name: name,
+           total: total,
+           request_id: request
          } = params
        )
        when is_binary(cap) and version in 1..2_147_483_647 and is_integer(total) and total > 0 and
               is_binary(request) do
-    upload = Map.get(params, "original_upload")
+    upload = Map.get(params, :original_upload)
 
     with true <- Regex.match?(~r/\A[0-9a-f]{64}\z/, request),
-         true <- not is_map_key(params, "original_upload") or D.Input.node_id?(upload),
+         true <- not is_map_key(params, :original_upload) or D.Input.node_id?(upload),
          {:ok, ^name} <- D.Input.name(name),
          :edit <- mode(name) do
       original = %{
-        request: :binary.copy(request),
-        name: :binary.copy(name),
-        upload: upload && :binary.copy(upload)
+        request: request,
+        name: name,
+        upload: upload
       }
 
       {:ok, {:restart_begin, cap, version, total, original, nil}}
@@ -965,15 +986,15 @@ defmodule PerimetrBase.DriveDocs do
     end
   end
 
-  defp parse(%{"op" => op, "cap" => cap, "expected" => version, "total" => total})
-       when op in ["begin", "recovery_begin"] and is_binary(cap) and is_integer(version) and
+  defp parse(%{op: op, cap: cap, expected: version, total: total})
+       when op in [:begin, :recovery_begin] and is_binary(cap) and is_integer(version) and
               is_integer(total) and total > 0 do
-    if op == "begin",
+    if op == :begin,
       do: {:ok, {:begin, cap, version, total}},
       else: {:ok, {:recovery_begin, cap, version, total, nil, nil}}
   end
 
-  defp parse(%{"op" => "outcome", "cap" => cap, "upload" => upload, "expected" => version})
+  defp parse(%{op: :outcome, cap: cap, upload: upload, expected: version})
        when is_binary(cap) and is_binary(upload) and version in 1..2_147_483_646 do
     if D.Input.node_id?(upload),
       do: {:ok, {:outcome, cap, upload, version}},
@@ -981,59 +1002,48 @@ defmodule PerimetrBase.DriveDocs do
   end
 
   defp parse(%{
-         "op" => op,
-         "cap" => cap,
-         "upload" => upload,
-         "offset" => offset,
-         "data" => data
+         op: op,
+         cap: cap,
+         upload: upload,
+         offset: offset,
+         data: data
        })
-       when op in ["chunk", "recovery_chunk"] and is_binary(cap) and is_binary(upload) and
+       when op in [:chunk, :recovery_chunk] and is_binary(cap) and is_binary(upload) and
               is_integer(offset) and offset >= 0 and is_binary(data) and data != "" do
     with {:ok, bytes} <- block(data, offset) do
-      if op == "chunk",
+      if op == :chunk,
         do: {:ok, {:chunk, cap, upload, offset, bytes}},
         else: {:ok, {:recovery_chunk, cap, upload, offset, bytes, nil}}
     end
   end
 
   defp parse(%{
-         "op" => "recovery_finish",
-         "cap" => cap,
-         "upload" => upload,
-         "expected" => version,
-         "total" => total
+         op: :recovery_finish,
+         cap: cap,
+         upload: upload,
+         expected: version,
+         total: total
        })
        when is_binary(cap) and is_binary(upload) and is_integer(version) and is_integer(total),
        do: {:ok, {:recovery_finish, cap, upload, version, total, nil}}
 
   defp parse(%{
-         "op" => op,
-         "cap" => cap,
-         "upload" => upload,
-         "expected" => version,
-         "total" => total
+         op: op,
+         cap: cap,
+         upload: upload,
+         expected: version,
+         total: total
        })
-       when op in ["finish", "abandon"] and is_binary(cap) and is_binary(upload) and
+       when op in [:finish, :abandon] and is_binary(cap) and is_binary(upload) and
               is_integer(version) and is_integer(total),
-       do: {:ok, {String.to_existing_atom(op), cap, upload, version, total}}
+       do: {:ok, {op, cap, upload, version, total}}
 
   defp parse(_), do: {:error, :invalid_input}
 
-  # Only the start of a file carries the ZIP signature.
-  defp block(data, offset) do
-    case Base.decode64(data) do
-      {:ok, bytes} when byte_size(bytes) > @limit -> {:error, :too_large}
-      {:ok, <<"PK", 3, 4, _::binary>> = bytes} -> {:ok, bytes}
-      {:ok, bytes} when offset > 0 -> {:ok, bytes}
-      {:ok, _} -> {:error, :unsupported}
-      :error -> {:error, :invalid_input}
-    end
-  end
-
-  defp encode({:ok, data}), do: Jason.encode!(Map.put(data, :ok, true))
-
-  defp encode({:error, reason}) do
-    reason = if reason in @errors, do: reason, else: :unavailable
-    Jason.encode!(%{ok: false, error: reason})
-  end
+  # Only the start of a file carries the signature of a ZIP or a PDF.
+  defp block(data, _) when byte_size(data) > @limit, do: {:error, :too_large}
+  defp block(<<"PK", 3, 4, _::binary>> = data, _), do: {:ok, data}
+  defp block("%PDF-" <> _ = data, _), do: {:ok, data}
+  defp block(data, offset) when offset > 0, do: {:ok, data}
+  defp block(_, _), do: {:error, :unsupported}
 end

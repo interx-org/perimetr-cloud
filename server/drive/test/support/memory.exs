@@ -39,6 +39,12 @@ defmodule DriveQA.Memory do
     end)
   end
 
+  # Remembered by the Agent, so that a folder with thousands of names stays quick.
+  defp key(name) do
+    Process.get({:key, name}) ||
+      Input.key(name) |> tap(&Process.put({:key, name}, &1))
+  end
+
   def lock(_, _), do: :ok
   def lock_shared(_, _), do: :ok
   defp db, do: Process.get(__MODULE__)
@@ -74,6 +80,11 @@ defmodule DriveQA.Memory do
     |> Enum.take(50)
   end
 
+  def count(_, p, folder, limit) do
+    entries = for {{w, _}, %{parent_id: ^folder}} <- db().nodes, w == p.workspace_id, do: 1
+    min(length(entries), limit)
+  end
+
   defp matches?(_, _, n, {:children, id}), do: n.parent_id == id
   defp matches?(_, _, n, {:link, link}), do: n.link == link
 
@@ -85,11 +96,12 @@ defmodule DriveQA.Memory do
   def insert(_, p, n, bytes) do
     w = p.workspace_id
     state = db()
+    key = key(n.name)
 
     if Enum.any?(state.nodes, fn {{space, _}, other} ->
          space == w and other.parent_id == n.parent_id and
            (not is_nil(n.parent_id) or state.owners[{w, other.id}] == p.account_id) and
-           Input.key(other.name) == Input.key(n.name)
+           key(other.name) == key
        end) do
       :duplicate
     else
@@ -129,7 +141,7 @@ defmodule DriveQA.Memory do
 
   def child(repo, p, id, name) do
     Enum.find_value(db().nodes, fn {{w, _}, n} ->
-      if w == p.workspace_id and n.parent_id == id and Input.key(n.name) == Input.key(name) and
+      if w == p.workspace_id and n.parent_id == id and key(n.name) == key(name) and
            node(repo, p, n.id) != nil,
          do: n
     end)
@@ -219,7 +231,7 @@ defmodule DriveQA.Memory do
 
     if Enum.any?(s.nodes, fn {{space, id}, other} ->
          space == w and n.parent_id == other.parent_id and
-           Input.key(n.name) == Input.key(other.name) and
+           key(n.name) == key(other.name) and
            (n.parent_id != nil or s.owners[{w, id}] == p.account_id)
        end) do
       {:error, :already_exists}
@@ -281,6 +293,16 @@ defmodule DriveQA.Memory do
     s = db()
     save(put_in(s.chunks[{p.workspace_id, u.id, u.offset}], data))
     start_upload(repo, p, %{u | offset: u.offset + byte_size(data), digest: digest})
+  end
+
+  def discard(_, p, u) do
+    s = db()
+
+    save(%{
+      s
+      | uploads: Map.delete(s.uploads, {p.workspace_id, p.account_id, u.id}),
+        chunks: Map.reject(s.chunks, fn {{_, id, _}, _} -> id == u.id end)
+    })
   end
 
   def seal(_, p, u) do

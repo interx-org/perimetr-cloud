@@ -1,0 +1,30 @@
+#!/bin/sh
+# Perimetr Cloud on this server. Lies in <home>/releases/<build>/bin.
+set -eu
+umask 077
+root=$(dirname "$(dirname "$(readlink -f "$0")")")
+home=$(dirname "$(dirname "$root")")
+
+case ${1-} in
+  update)
+    # The newest script brings the newest package and does the rest.
+    shift
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    trap 'exit 130' INT TERM
+    curl -fsSL --proto '=https' --retry 3 -o "$work/install.sh" "$(cat "$root/update-url")" || {
+      echo "Stopped: the newest version could not be downloaded; nothing was changed" >&2
+      exit 1
+    }
+    sh "$work/install.sh" --update --home "$home" "$@"
+    exit
+    ;;
+  prepare | install | copy | outside | uninstall)
+    # One change at a time, also when the nightly copy begins now.
+    exec 9>"$home/.lock"
+    flock -n 9 || { echo "Waiting for another operation"; flock 9; }
+    ;;
+esac
+
+if [ "${1-}" = install ] && [ -t 0 ]; then set -- "$@" --terminal; fi
+exec "$root/bin/perimetr_base" eval 'PerimetrCloud.CLI.run()' "$@"

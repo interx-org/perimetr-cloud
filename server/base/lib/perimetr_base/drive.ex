@@ -1,12 +1,16 @@
 defmodule PerimetrBase.Drive do
   @moduledoc false
   @behaviour PerimetrDrive.Base
-  alias PerimetrBase.{Accounts, DB, Gate, Password, Repo}
-  alias PerimetrDrive.Postgres
+  alias PerimetrBase.{Accounts, Computers, DB, Gate, Password, Repo}
+  alias PerimetrDrive.{Input, Postgres}
 
   @impl true
   def interface, do: "perimetr.base.drive/0.1.0-qa.1"
-  def handle, do: PerimetrDrive.new(Repo, __MODULE__)
+  def handle, do: handle(Repo, __MODULE__)
+
+  # Every handle of the Drive is made here, so that each write knows the free space.
+  def handle(repo, base),
+    do: %{PerimetrDrive.new(repo, base) | space: &PerimetrBase.DriveSpace.enough?/1}
 
   # Sticky opt-in on a brand new Base schema. Both sides must agree on
   # every restart. Never infer disabled mode from a database error.
@@ -51,24 +55,75 @@ defmodule PerimetrBase.Drive do
 
   # The native session never leaves the server. Bind the chosen office for
   # all calls while building one page, including any separate metadata reads.
-  def context(sid) do
-    DB.read(fn db, settings ->
-      with "active" <- settings["phase"],
-           %{"role" => "employee", "id" => id} = user <- Accounts.current(db, sid),
-           %{"office_id" => office, "name" => name} <- office(db, id) do
-        w = workspace(DB.schema!(db), office)
+  # A computer of the desktop program is {:app, token}, see Computers.
+  def context(key), do: DB.read(&context!(&1, &2, key))
 
-        %{
-          session: "web:" <> w <> ":" <> sid,
-          user: user,
-          organization: settings["organization"],
-          office: name,
-          workspace: w
-        }
-      else
-        _ -> DB.reject(db, :forbidden)
-      end
+  defp context!(db, settings, key) do
+    {kind, sid} = if is_tuple(key), do: key, else: {:web, key}
+
+    with "active" <- settings["phase"],
+         %{"role" => "employee", "id" => id} = user <- signed(db, kind, sid),
+         %{"office_id" => office, "name" => name} <- office(db, id) do
+      if kind == :app, do: :ok = Computers.touch(db, sid)
+      w = workspace(DB.schema!(db), office)
+
+      %{
+        session: "#{kind}:#{w}:#{sid}",
+        user: user,
+        organization: settings["organization"],
+        office: name,
+        workspace: w
+      }
+    else
+      _ -> DB.reject(db, :forbidden)
+    end
+  end
+
+  defp signed(db, :web, sid), do: Accounts.current(db, sid)
+  defp signed(db, :app, token), do: Computers.current(db, token)
+
+  # Everything a computer finds at the top: own folders under their names, shared
+  # ones with the name of the owner. The label is also the first part of the path,
+  # so it does not depend on what other people share later.
+  def entrance(token) do
+    DB.read(fn db, settings ->
+      ctx = context!(db, settings, {:app, token})
+      me = to_string(ctx.user["id"])
+      found = Postgres.roots(query(db), %{workspace_id: ctx.workspace, account_id: me})
+      owners = found |> Enum.map(& &1.owner_id) |> Enum.uniq()
+
+      people =
+        db
+        |> DB.rows("SELECT id::text AS id,name FROM users WHERE id::text=ANY($1::text[])", [
+          owners
+        ])
+        |> Map.new(&{&1["id"], &1["name"]})
+
+      {own, shared} = Enum.split_with(found, &(&1.owner_id == me))
+      {ctx, labels(own, shared, people)}
     end)
+  end
+
+  defp labels(own, shared, people) do
+    own = Enum.map(own, &Map.put(&1, :label, &1.name))
+    shared = Enum.map(shared, &Map.put(&1, :label, label(&1, people[&1.owner_id], nil)))
+    count = Enum.frequencies_by(own ++ shared, &Input.key(&1.label))
+
+    shared =
+      Enum.map(shared, fn root ->
+        if count[Input.key(root.label)] == 1,
+          do: root,
+          else: %{root | label: label(root, people[root.owner_id], binary_part(root.id, 0, 8))}
+      end)
+
+    own ++ shared
+  end
+
+  defp label(root, owner, id) do
+    owner = Input.person(owner || "")
+    owner = if owner == "", do: root.owner_id, else: owner
+    suffix = " (" <> Enum.join([owner | List.wrap(id)], " ") <> ")"
+    Input.clip(root.name, 255 - byte_size(suffix)) <> suffix
   end
 
   def effective_office_id(db, id) do
@@ -108,9 +163,10 @@ defmodule PerimetrBase.Drive do
     if allowed?(db), do: resolve(db, token), else: {:error, :denied}
   end
 
-  defp resolve(db, "web:" <> value) do
+  defp resolve(db, <<kind::binary-size(3), ":", value::binary>>) when kind in ["web", "app"] do
     with [w, sid] <- String.split(value, ":", parts: 2),
-         %{"role" => "employee", "id" => id} = user <- Accounts.current(db, sid),
+         %{"role" => "employee", "id" => id} = user <-
+           signed(db, String.to_existing_atom(kind), sid),
          %{"office_id" => office} <- office(db, id),
          ^w <- workspace(DB.schema!(db), office) do
       {:ok, Map.put(principal(w, to_string(id)), :display_name, user["name"])}

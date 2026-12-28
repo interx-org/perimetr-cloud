@@ -106,6 +106,55 @@ defmodule DriveQA.DataPlane do
         assert {:error, :not_found} = D.begin_upload(d, @editor, t, 3, :fresh)
       end
 
+      test "a file of another type beside an unchanged original takes its name or a free one", %{
+        drive: d,
+        r: r
+      } do
+        d = %{d | copy_clock: fn -> ~U[2026-03-04 05:06:07Z] end}
+        :ok = D.grant(d, @owner, r, "editor", :write)
+        {:ok, old} = D.upload(d, @owner, r, "Счёт.1.DOC", "old")
+        t = {:beside, old, "docx"}
+
+        make = fn who, t ->
+          with {:ok, %{id: id}} <- D.begin_upload(d, who, t, 3, :fresh),
+               {:ok, 3} <- D.chunk(d, who, id, 0, "new"),
+               do: D.publish(d, who, t, 3, id)
+        end
+
+        assert {:ok, %{name: "Счёт.1.docx", version: 1, parent_id: ^r, root_id: ^r} = new} =
+                 make.(@owner, t)
+
+        assert {:ok, %{bytes: "new"}} = D.download(d, @owner, new.id)
+        # Taken, also in other letters: never replaced.
+        assert {:ok, %{name: "Счёт.1_editor_2026-03-04_05-06-07.docx"}} = make.(@editor, t)
+        assert {:ok, %{name: "Счёт.1_editor_2026-03-04_05-06-07_2.docx"}} = make.(@editor, t)
+        assert {:ok, %{version: 1, bytes: "new"}} = D.download(d, @owner, new.id)
+        assert {:ok, %{version: 1, bytes: "old"}} = D.download(d, @owner, old.id)
+
+        # The name may be taken, and everything may change, while the file is staged.
+        {:ok, %{id: id}} = D.begin_upload(d, @editor, t, 3, :fresh)
+        assert {:ok, 3} = D.chunk(d, @editor, id, 0, "new")
+        :ok = D.grant(d, @owner, r, "editor", :read)
+        assert {:error, :forbidden} = D.publish(d, @editor, t, 3, id)
+        :ok = D.revoke(d, @owner, r, "editor")
+        assert {:error, :not_found} = D.publish(d, @editor, t, 3, id)
+        :ok = D.grant(d, @owner, r, "editor", :write)
+        assert {:ok, %{token: token}} = D.path(d, @owner, r, [], :lock)
+        assert {:error, :locked} = D.publish(d, @editor, t, 3, id)
+        assert :ok = D.path(d, @owner, r, [], :unlock, %{token: token})
+        assert {:ok, _} = D.upload_version(d, @owner, old.id, 1, "other")
+        assert {:error, :conflict} = D.publish(d, @editor, t, 3, id)
+        assert {:error, :conflict} = make.(@owner, t)
+        assert {:error, :conflict} = make.(@owner, {:beside, %{old | version: 2}, "DOC"})
+        assert {:error, :invalid_input} = make.(@owner, {:beside, %{old | version: 2}, "a/b"})
+        assert {:ok, _} = make.(@owner, {:beside, %{old | version: 2}, "docx"})
+
+        # A name that has no room for the longer extension becomes shorter.
+        {:ok, long} = D.upload(d, @owner, r, String.duplicate("Ё", 125) <> "a.doc", "old")
+        assert {:ok, %{name: name}} = make.(@owner, {:beside, long, "docx"})
+        assert byte_size(name) <= 255 and String.ends_with?(name, ".docx")
+      end
+
       test "conflict uses a portable profile name and original compound stem", %{drive: d, r: r} do
         {:ok, principal} = DriveQA.Base.current_principal(d.repo, @owner)
         DriveQA.Base.put(@owner, {:ok, Map.put(principal, :display_name, " Иван / Иванов: ")})
@@ -215,6 +264,212 @@ defmodule DriveQA.DataPlane do
         assert {:ok, %{bytes: "next"}} = D.download(d, @owner, dst.id)
         assert {:error, :not_found} = D.stat(d, @owner, tmp.id)
         assert :ok = D.path(d, @owner, r, ["doc"], :unlock, %{token: token})
+      end
+
+      # Entries that no interface created: folders of older servers hold more than the limit.
+      defp fill(d, folder, count) do
+        {:ok, p} = DriveQA.Base.current_principal(d.repo, @owner)
+
+        for part <- Enum.chunk_every(1..count, 100) do
+          :ok =
+            d.store.transaction(d.repo, fn tx ->
+              :ok = d.store.lock(tx, p.workspace_id)
+              {%{root_id: root}, :owner} = d.store.node(tx, p, folder)
+
+              for n <- part do
+                id = Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
+                node = %{id: id, root_id: root, parent_id: folder, name: "fill-#{n}"}
+                node = Map.merge(node, %{kind: :folder, version: nil, link: nil})
+                :ok = d.store.insert(tx, p, node, nil)
+              end
+
+              :ok
+            end)
+        end
+
+        :ok
+      end
+
+      @tag timeout: 240_000
+      test "every way to add an entry stops at the limit, new versions never do", %{
+        drive: d,
+        r: r,
+        f: f,
+        i: i
+      } do
+        dir = "Ёлка"
+        {:ok, gone} = D.upload(d, @owner, f, "gone", "x")
+        {:ok, _} = D.trash(d, @owner, gone.id, 1)
+        {:ok, outside} = D.upload(d, @owner, r, "outside", "from outside")
+        :ok = fill(d, f, 1998)
+
+        # Started while there was room.
+        early = {:new, f, "early"}
+        {:ok, %{id: up}} = D.begin_upload(d, @owner, early, 3)
+        {:ok, 3} = D.chunk(d, @owner, up, 0, "abc")
+
+        # Two writers and one free place.
+        race = [
+          Task.async(fn -> D.upload(d, @owner, f, "one", "1") end),
+          Task.async(fn -> D.path(d, @owner, r, [dir, "two"], {:put, "2"}) end)
+        ]
+
+        assert [{:error, :too_many}, {:ok, _}] = race |> Task.await_many(20_000) |> Enum.sort()
+
+        full = {:error, :too_many}
+        assert full == D.publish(d, @owner, early, 3, up)
+        assert full == D.begin_upload(d, @owner, {:new, f, "late"}, 3)
+        assert full == D.begin_upload(d, @owner, {:dav, r, [dir, "late"], %{}}, nil)
+        assert full == D.upload(d, @owner, f, "late", "x")
+        assert full == D.create_folder(d, @owner, f, "late")
+        assert full == D.path(d, @owner, r, [dir, "late"], :mkdir)
+        assert full == D.path(d, @owner, r, [dir, "late"], {:put, "x"})
+        assert full == D.path(d, @owner, r, [dir, "late"], :lock)
+        assert full == D.path(d, @owner, r, ["outside"], {:move, [dir, "late"]})
+        assert full == D.undelete(d, @owner, gone.id)
+        assert {:ok, %{parent_id: ^r}} = D.stat(d, @owner, outside.id)
+        assert {:ok, []} = D.search(d, @owner, "late")
+
+        # The files that are there stay editable, by each way to write a version.
+        assert {:ok, %{version: 2}} = D.upload_version(d, @owner, i, 1, "two")
+        file = [dir, "Отчёт.txt"]
+        {:ok, n} = D.stat(d, @owner, i)
+        tag = &%{match: D.etag(%{n | version: &1})}
+        assert {:ok, %{version: 3}} = D.path(d, @owner, r, file, {:put, "three"}, tag.(2))
+        {:ok, %{id: next}} = D.begin_upload(d, @owner, {:version, i, 3}, 4)
+        {:ok, 4} = D.chunk(d, @owner, next, 0, "four")
+        assert {:ok, %{version: 4}} = D.publish(d, @owner, {:version, i, 3}, 4, next)
+        assert {:ok, %{version: 5}} = D.restore(d, @owner, i, 1, 4)
+        over = %{overwrite: true, destination_match: tag.(5).match}
+        assert {:ok, %{version: 6}} = D.path(d, @owner, r, ["outside"], {:move, file}, over)
+        assert {:ok, %{bytes: "from outside"}} = D.download(d, @owner, i)
+
+        # A new name in the same folder is no new entry. A move out makes room.
+        assert {:ok, _} = D.path(d, @owner, r, file, {:move, [dir, "renamed"]})
+        assert {:ok, _} = D.path(d, @owner, r, [dir, "renamed"], {:move, ["renamed"]})
+        assert {:ok, %{version: 1}} = D.publish(d, @owner, early, 3, up)
+        assert full == D.undelete(d, @owner, gone.id)
+        assert {:ok, _} = D.path(d, @owner, r, [dir, "early"], {:move, ["early"]})
+        assert {:ok, _} = D.undelete(d, @owner, gone.id)
+        assert full == D.upload(d, @owner, f, "late", "x")
+      end
+
+      @tag timeout: 240_000
+      test "a folder over the limit opens completely, and its files can be moved out", %{
+        drive: d,
+        r: r,
+        f: f,
+        i: i
+      } do
+        :ok = fill(d, f, 2002)
+        assert {:ok, [%{id: ^f} | all]} = D.path(d, @owner, r, ["Ёлка"], :children)
+        ids = Enum.map(all, & &1.id)
+        assert length(all) == 2003
+        assert ids == Enum.sort(ids) and ids == Enum.uniq(ids) and i in ids
+
+        paged =
+          Stream.unfold(nil, fn cursor ->
+            {:ok, page} = D.list(d, @owner, f, cursor)
+            if page != [], do: {Enum.map(page, & &1.id), List.last(page).id}
+          end)
+
+        assert Enum.concat(paged) == ids
+
+        move = &D.path(d, @owner, r, ["Ёлка", &1], {:move, [&1]})
+        for n <- 1..3, do: assert({:ok, _} = move.("fill-#{n}"))
+        assert {:error, :too_many} = D.create_folder(d, @owner, f, "late")
+        assert {:ok, _} = move.("fill-4")
+        assert {:ok, _} = D.create_folder(d, @owner, f, "late")
+        assert {:error, :too_many} = D.create_folder(d, @owner, f, "later")
+      end
+
+      @tag timeout: 240_000
+      test "a copy of a conflict leaves a full folder for the nearest one above with room", %{
+        drive: d,
+        r: r,
+        f: f
+      } do
+        {:ok, deep} = D.create_folder(d, @owner, f, "deep")
+        {:ok, old} = D.upload(d, @owner, deep.id, "doc.txt", "old")
+        {:ok, _} = D.upload_version(d, @owner, old.id, 1, "other")
+        t = {:beside, old}
+
+        stage = fn ->
+          {:ok, %{id: id}} = D.begin_upload(d, @owner, t, 3, :fresh)
+          {:ok, 3} = D.chunk(d, @owner, id, 0, "new")
+          id
+        end
+
+        # The folders fill up after the upload began.
+        [first, second, third] = for _ <- 1..3, do: stage.()
+        :ok = fill(d, deep.id, 1999)
+        assert {:ok, %{parent_id: ^f, version: 1}} = D.publish(d, @owner, t, 3, first)
+        :ok = fill(d, f, 1997)
+        assert {:ok, %{parent_id: ^r, id: copy}} = D.publish(d, @owner, t, 3, second)
+        assert {:ok, %{bytes: "new"}} = D.download(d, @owner, copy)
+
+        # No room up to the top: refused, and the blocks wait for the next attempt.
+        :ok = fill(d, r, 1998)
+        assert {:error, :too_many} = D.publish(d, @owner, t, 3, third)
+        assert {:error, :too_many} = D.begin_upload(d, @owner, t, 3, :fresh)
+        {:ok, _} = D.trash(d, @owner, copy, 1)
+        assert {:ok, %{parent_id: ^r}} = D.publish(d, @owner, t, 3, third)
+        assert {:ok, %{version: 2, bytes: "other"}} = D.download(d, @owner, old.id)
+      end
+
+      test "without space new data is refused, the rest works and a transfer can go on", %{
+        drive: d,
+        r: r,
+        f: f,
+        i: i
+      } do
+        free = :atomics.new(1, [])
+        :atomics.put(free, 1, 10)
+        d = %{d | space: fn bytes -> :atomics.get(free, 1) >= bytes end}
+        full = {:error, :no_space}
+        t = {:new, f, "new"}
+        assert full == D.begin_upload(d, @owner, t, 11)
+        assert {:ok, %{id: id}} = D.begin_upload(d, @owner, t, 3)
+        :atomics.put(free, 1, -1)
+        assert full == D.chunk(d, @owner, id, 0, "abc")
+        assert full == D.begin_upload(d, @owner, t, 3)
+        assert full == D.begin_upload(d, @owner, {:dav, r, ["new"], %{}}, nil)
+        assert full == D.upload(d, @owner, f, "x", "")
+        assert full == D.create_folder(d, @owner, nil, "x")
+        assert full == D.path(d, @owner, r, ["x"], :mkdir)
+        assert full == D.path(d, @owner, r, ["x"], :lock)
+        assert full == D.path(d, @owner, r, ["x"], {:put, "x"})
+        assert full == D.upload_version(d, @owner, i, 1, "x")
+        {:ok, n} = D.stat(d, @owner, i)
+        file = ["Ёлка", "Отчёт.txt"]
+        assert full == D.path(d, @owner, r, file, {:put, "x"}, %{match: D.etag(n)})
+
+        # Whoever may not write learns nothing about the disk.
+        assert {:error, :not_found} = D.upload(d, @editor, f, "x", "")
+        assert {:ok, %{version: 1, bytes: "Москва"}} = D.download(d, @owner, i)
+        assert {:ok, _} = D.path(d, @owner, r, file, {:move, ["moved"]})
+        assert {:ok, _} = D.trash(d, @owner, i, 1)
+        assert {:ok, _} = D.undelete(d, @owner, i)
+
+        # What was stored before may still be published: it needs no more room.
+        :atomics.put(free, 1, 3)
+        assert {:ok, 3} = D.chunk(d, @owner, id, 0, "abc")
+        :atomics.put(free, 1, -1)
+        assert {:ok, %{version: 1}} = D.publish(d, @owner, t, 3, id)
+      end
+
+      test "an unfinished transfer can be dropped only by the one who began it", %{
+        drive: d,
+        r: r
+      } do
+        :ok = D.grant(d, @owner, r, "editor", :write)
+        t = {:dav, r, ["new"], %{}}
+        {:ok, %{id: id}} = D.begin_upload(d, @owner, t, 3)
+        {:ok, 3} = D.chunk(d, @owner, id, 0, "abc", r)
+        assert {:error, :not_found} = D.abandon(d, @editor, t, 3, id)
+        assert :ok = D.abandon(d, @owner, t, 3, id)
+        assert {:error, :not_found} = D.publish(d, @owner, t, 3, id)
+        assert {:error, :not_found} = D.abandon(d, @owner, t, 3, id)
       end
     end
   end

@@ -1,0 +1,50 @@
+main.wide:has(#file) { width: 96%; padding: 1rem 0 2rem }
+#file { padding: 1rem; margin: 0; display: flex; flex-direction: column; min-height: calc(100dvh - 9rem) }
+.file-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem 1rem; margin-bottom: .7rem }
+.file-head h1 { font-size: 1.16rem; letter-spacing: 0; margin: 0; min-width: 8rem }
+#file-state { min-width: 7rem; text-align: end; font-weight: 600; color: var(--accent) }
+#file-state[data-kind=unsaved] { color: #912b26 }
+.file-note { margin: 0 0 .7rem; padding: .6rem .8rem; border-radius: .6rem; color: #782f08; background: #fff4df }
+.file-tabs { display: none; gap: .5rem; margin-bottom: .7rem }
+.file-tabs button { background: #e7f5f2; color: var(--accent) }
+.file-tabs [aria-pressed=true] { background: var(--accent); color: white }
+.file-panes { flex: 1; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr); gap: 1rem; min-height: 20rem }
+#file-source { margin: 0; height: 100%; min-height: 24rem; resize: none; font: .95rem/1.55 ui-monospace, Consolas, monospace; tab-size: 4 }
+#file-preview { overflow: auto; box-shadow: none; padding: .7rem 1rem; max-height: calc(100dvh - 13rem) }
+#file-preview > :first-child { margin-top: 0 }
+#file-preview h1, #file-preview h2, #file-preview h3 { letter-spacing: 0; margin: 1.1em 0 .5em }
+#file-preview h1 { font-size: 1.6rem } #file-preview h2 { font-size: 1.3rem }
+#file-preview p, #file-preview span { color: inherit; font-size: inherit }
+#file-preview pre { overflow: auto; padding: .7rem; border-radius: .5rem; background: #f2f5f6; text-align: left; direction: ltr }
+#file-preview code { font: .9em ui-monospace, Consolas, monospace; background: #f2f5f6; border-radius: .25rem; padding: .1em .25em }
+#file-preview pre code { padding: 0 }
+#file-preview blockquote { margin: 1em 0; padding-inline-start: 1rem; border-inline-start: 3px solid var(--edge) }
+#file-preview .table { overflow: auto }
+#file-preview table { border-collapse: collapse }
+#file-preview th, #file-preview td { border: 1px solid var(--edge); padding: .35rem .6rem; text-align: start }
+#file-preview .center { text-align: center } #file-preview .end { text-align: end }
+#file-preview .task { list-style: none }
+#file-preview .no-link { text-decoration: underline dotted }
+@media (max-width: 800px) {
+  .file-tabs { display: flex }
+  .file-panes { grid-auto-flow: row }
+  [data-view=source] #file-preview, [data-view=preview] #file-source { display: none }
+  #file-preview { max-height: none }
+}
+.file-tools { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .7rem }
+.file-tools span:not([hidden]) { display: flex; flex-wrap: wrap; gap: .5rem }
+.file-tools button, .file-tools .button { background: #e7f5f2; color: var(--accent); min-width: 2.9rem; text-align: center }
+.file-tools button:hover, .file-tools .button:hover { background: #d3ebe6 }
+.file-tools [data-tool=save], .file-tools [data-tool=apply] { background: var(--accent); color: white }
+.file-tools button:disabled { opacity: .5; cursor: default }
+.file-hint { margin: .7rem 0 0; font-size: .85rem }
+#file-stage { flex: none; display: grid; overflow: auto; height: max(20rem, calc(100dvh - 17rem)); background: #e4eaeb; border-radius: .6rem }
+#file-sheet { position: relative; margin: auto; line-height: 0; direction: ltr }
+#file-picture, #file-canvas { max-width: none; image-orientation: from-image }
+#file-frame { position: absolute; box-shadow: 0 0 0 100vmax #0007; outline: 2px solid white; cursor: move; touch-action: none }
+#file-sheet:has(#file-frame:not([hidden])) { overflow: hidden }
+#file-frame i { position: absolute; width: 1.5rem; height: 1.5rem; background: white; border: 2px solid var(--accent); border-radius: .25rem; touch-action: none }
+#file-frame [data-corner=nw] { left: 0; top: 0; cursor: nwse-resize }
+#file-frame [data-corner=ne] { right: 0; top: 0; cursor: nesw-resize }
+#file-frame [data-corner=sw] { left: 0; bottom: 0; cursor: nesw-resize }
+#file-frame [data-corner=se] { right: 0; bottom: 0; cursor: nwse-resize }

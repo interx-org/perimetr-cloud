@@ -3,6 +3,7 @@ defmodule PerimetrBase.Office do
   alias PerimetrBase.{
     Accounts,
     CatalogStore,
+    Computers,
     DB,
     Drive,
     Input,
@@ -280,6 +281,7 @@ defmodule PerimetrBase.Office do
     if active == 0, do: Drive.remove!(conn, id, office_ids(conn, id))
     1 = DB.run(conn, "UPDATE users SET active = $1 WHERE id = $2", [active, id])
     Accounts.revoke(conn, id)
+    Computers.revoke_all(conn, id)
 
     record(
       conn,
@@ -405,6 +407,9 @@ defmodule PerimetrBase.Office do
           else: removed
 
       Drive.remove!(conn, id, revoked)
+      # Lost rights end the computers too, and returning them brings none back. An
+      # ordinary edit of the card does not ask anybody for the password again.
+      if revoked != [] or p["role"] != staff["role"], do: Computers.revoke_all(conn, id)
     end
 
     unless private_only, do: Accounts.revoke(conn, target)
