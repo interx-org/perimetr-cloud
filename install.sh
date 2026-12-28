@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs or updates Perimetr Cloud on this Ubuntu server from a clone:
 #
-#   sh install.sh --ip 192.168.1.10 --clients 192.168.1.0/24 --org "ООО Пример"
+#   sh install.sh
 #
 # Nothing is built here. The script fetches install.sh of the latest release and
 # hands all options over to it; that one checks the server and the package.

@@ -24,8 +24,11 @@
 ```sh
 git clone https://github.com/interx-org/perimetr-cloud perimetr-cloud-source
 cd perimetr-cloud-source
-sh install.sh --ip 192.168.1.10 --clients 192.168.1.0/24 --org "ООО Пример"
+sh install.sh
 ```
+
+Адрес сервера и его сеть скрипт определит сам и после загрузки покажет. Если они
+верны, нажмите Enter, если нет, введите свои.
 
 Скрипт берёт готовый пакет из
 [последнего выпуска](https://github.com/interx-org/perimetr-cloud/releases/latest),
@@ -35,9 +38,11 @@ sh install.sh --ip 192.168.1.10 --clients 192.168.1.0/24 --org "ООО Прим�
 попадёт в `~/perimetr-cloud-server`. Скрипт назовёт папку, подставляйте её дальше
 в этом тексте.
 
-- `--ip` — адрес этого сервера. Без него скрипт возьмёт адрес сетевой карты.
-- `--clients` — сети, из которых разрешён вход, через запятую. Без него скрипт
-  возьмёт сеть сервера.
+Параметры нужны, только если обычные значения не подходят:
+
+- `--ip` — адрес этого сервера, если у него несколько сетей.
+- `--clients` — сети, из которых разрешён вход, через запятую, если кроме сети
+  сервера нужна ещё одна, например VPN: `--clients 192.168.1.0/24,10.8.0.0/24`.
 - `--port` — по умолчанию 8443. Редактор документов занимает следующий порт, 8444.
 - `--home` — папка установки, по умолчанию `~/perimetr-cloud`.
 
@@ -57,7 +62,7 @@ sh install.sh --ip 192.168.1.10 --clients 192.168.1.0/24 --org "ООО Прим�
 
 ```sh
 curl -fLO https://github.com/ONLYOFFICE/DocumentServer/releases/download/v10.0.0/onlyoffice-documentserver_amd64.deb
-sh install.sh --engine onlyoffice-documentserver_amd64.deb --ip 192.168.1.10
+sh install.sh --engine onlyoffice-documentserver_amd64.deb
 ```
 
 Устанавливать этот пакет через `apt` не нужно.
