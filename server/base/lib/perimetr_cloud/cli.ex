@@ -1,7 +1,7 @@
 defmodule PerimetrCloud.CLI do
   @moduledoc "Commands of the installed `perimetr` program. `update` starts in the shell part."
   import PerimetrCloud.Refused, only: [need!: 2]
-  alias PerimetrCloud.{Files, Install, Refused, Runtime, System, Update}
+  alias PerimetrCloud.{Files, Handover, Install, Refused, Runtime, System, Update}
   alias PerimetrCloud.Office.Vendor
 
   @usage """
@@ -11,6 +11,11 @@ defmodule PerimetrCloud.CLI do
     perimetr copy                make a copy now
     perimetr outside PLACE       also send every nightly copy, encrypted, to PLACE:
                                  /folder on another disk or user@host:/folder
+    perimetr share PLACE         systems or computers use the same data in turn,
+                                 through PLACE, a shared folder or drive; shows a code
+    perimetr join PLACE          the same on another system; asks for that code
+    perimetr accept              take the last data of the other system although it
+                                 was not shut down properly
     perimetr update              copy everything, then install the newest version
     perimetr logs [LINES]        the last messages of the service
     perimetr uninstall           remove the service, keep documents and copies
@@ -96,13 +101,32 @@ defmodule PerimetrCloud.CLI do
   defp command(["outside", target], home, _),
     do: System.part(:outside).configure(Install.load!(home), target)
 
+  defp command(["share", place], home, _) do
+    code = share!(Install.load!(home), place, nil)
+
+    IO.puts("""
+    This system now keeps its data for the other systems in #{Path.expand(place)}
+    Code for the other systems, keep it like a password:
+
+      #{code}
+    """)
+  end
+
+  # The code is asked for, because arguments are visible to every user of the server.
+  defp command(["join", place], home, _) do
+    cfg = Install.load!(home)
+    share!(cfg, place, answer("Code of the first system: "))
+    IO.puts("This system now uses the shared data in turn.")
+  end
+
+  defp command(["accept"], home, _), do: accept(Install.load!(home))
+
   defp command(["uninstall"], home, _), do: Install.uninstall(Install.load!(home))
   defp command(["logs"], home, options), do: command(["logs", "200"], home, options)
 
   defp command(["logs", lines], home, _) do
     need!(lines =~ ~r/\A[0-9]{1,6}\z/, "give the number of lines")
-    args = ["--user", "-u", Install.service(Install.load!(home)), "-n", lines, "--no-pager"]
-    IO.write(System.run!("journalctl", args))
+    IO.write(Install.logs(Install.load!(home), lines))
   end
 
   defp command([help], _, _) when help in ~w(help --help -h), do: IO.puts(@usage)
@@ -195,16 +219,91 @@ defmodule PerimetrCloud.CLI do
     if own?, do: Map.put(meta, "ip", meta["host"]), else: meta
   end
 
+  ## Two systems with the same data
+
+  defp share!(cfg, place, code) do
+    changed!(cfg, fn ->
+      Handover.share!(cfg["home"], Path.expand(place), code)
+    end)
+  end
+
+  defp accept(cfg) do
+    case Handover.waiting(cfg["home"]) do
+      nil ->
+        IO.puts("There is nothing to accept.")
+
+      last ->
+        IO.puts("""
+        The other system was not shut down properly. Its last data is of #{last["created"]}.
+        Later changes made there will be missing here.
+        """)
+
+        need!(answer("Take this data? Type yes: ") == "yes", "nothing was changed")
+        changed!(cfg, fn -> Handover.accept!(cfg["home"], last["digest"]) end)
+
+        IO.puts("""
+        The data was taken. Sign-in is closed until the owner sets a new password:
+        open https://#{cfg["ip"]}:#{cfg["port"]}/ and enter the code from this file:
+          #{Install.state(cfg)}/data/setup.code
+        Then give the employees access again.
+        """)
+    end
+  end
+
+  # Settings that are refused, or with which the service does not start, are taken back.
+  defp changed!(cfg, change) do
+    home = cfg["home"]
+
+    before = Handover.settings(home)
+    cluster = File.read(Path.join(home, "state/cluster"))
+
+    result =
+      try do
+        change.()
+      rescue
+        error ->
+          Handover.settings!(home, before)
+          reraise error, __STACKTRACE__
+      end
+
+    try do
+      Install.stop!(cfg)
+      Install.launch!(cfg)
+
+      with {:error, reason} <- Install.host().wait_ready(cfg, :site),
+           do: raise(Refused, "the service did not start: #{reason}; see: perimetr logs")
+    rescue
+      error ->
+        # Data that was already taken stays connected to its place.
+        if File.read(Path.join(home, "state/cluster")) == cluster do
+          Install.stop_quietly(cfg)
+          Handover.settings!(home, before)
+          Install.launch!(cfg)
+        end
+
+        reraise error, __STACKTRACE__
+    end
+
+    result
+  end
+
+  defp answer(question) do
+    case IO.gets(question) do
+      text when is_binary(text) -> String.trim(text)
+      _ -> ""
+    end
+  end
+
   ## Status
 
   defp status(cfg) do
     copies = System.part(:backup).list(cfg["copies"])
-    {active, _} = Install.host().systemctl(["is-active", Install.service(cfg)])
+    active = Install.active(cfg)
 
     row("Address", "https://#{cfg["ip"]}:#{cfg["port"]}/")
-    row("Service", String.trim(active))
+    row("Service", active)
     row("Version", Install.build(cfg["revision"]))
-    row("Documents", documents(String.trim(active), Runtime.status(cfg["home"])))
+    row("Documents", documents(active, Runtime.status(cfg["home"])))
 
     row(
       "Last copy",
@@ -212,6 +311,7 @@ defmodule PerimetrCloud.CLI do
     )
 
     row("Outside", outside(cfg))
+    if place = shared(cfg["home"]), do: row("Shared", place)
   end
 
   defp row(name, value), do: IO.puts(String.pad_trailing(name <> ":", 11) <> value)
@@ -224,6 +324,25 @@ defmodule PerimetrCloud.CLI do
 
   defp documents("active", %{"office" => office}), do: office
   defp documents(_, _), do: "not running"
+
+  defp shared(home) do
+    path = Path.join(home, "handover.json")
+
+    if File.exists?(path) do
+      place = path |> Files.read!(4096) |> Jason.decode!() |> Map.fetch!("place")
+
+      note =
+        try do
+          if Handover.waiting(home),
+            do: "; the other system was not shut down properly, see: perimetr accept",
+            else: ""
+        rescue
+          error in Refused -> "; " <> error.message
+        end
+
+      place <> note
+    end
+  end
 
   defp outside(%{"outside" => target} = cfg) do
     sent = Path.join(cfg["home"], "outside.json")

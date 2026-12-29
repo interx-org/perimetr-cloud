@@ -1,6 +1,7 @@
 defmodule PerimetrCloud.BuildTest do
   # The refusals of build.sh; the finished package itself is checked by every install.
   use ExUnit.Case, async: true
+  @moduletag :unix
   alias PerimetrCloud.Files
 
   @build Path.expand("../../../package/build.sh", __DIR__)

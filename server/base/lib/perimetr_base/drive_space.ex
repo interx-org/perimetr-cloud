@@ -65,14 +65,8 @@ defmodule PerimetrBase.DriveSpace do
   end
 
   defp measure(dir) do
-    with {:unix, :linux} <- :os.type(),
-         args = ["-B1", "--output=avail", "--", dir],
-         {output, 0} <- PerimetrCloud.System.run("df", args, timeout: 5_000),
-         [_, value] <- String.split(output, "\n", trim: true),
-         {free, ""} <- value |> String.trim() |> Integer.parse() do
-      free
-    else
-      _ -> nil
-    end
+    PerimetrCloud.System.free!(dir)
+  rescue
+    _ -> nil
   end
 end

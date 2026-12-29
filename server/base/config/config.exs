@@ -6,7 +6,9 @@ config :perimetr_base, :cloud,
   host: PerimetrCloud.Host,
   office: PerimetrCloud.Office,
   backup: PerimetrCloud.Backup,
-  outside: PerimetrCloud.Outside
+  outside: PerimetrCloud.Outside,
+  services:
+    if(:os.type() == {:unix, :darwin}, do: PerimetrCloud.Launchd, else: PerimetrCloud.Systemd)
 
 config :logger, level: :warning
 

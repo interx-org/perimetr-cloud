@@ -12,7 +12,6 @@ defmodule PerimetrCloud.Backup do
   alias PerimetrCloud.{Files, Outside, Postgres, Refused}
 
   @format 1
-  @target "ubuntu"
   @segment 16 * 1024 * 1024
   @block 1024 * 1024
   @reserve 1024 * 1024 * 1024
@@ -33,6 +32,7 @@ defmodule PerimetrCloud.Backup do
     if File.exists?(Path.join(state, "data/setup.code")) do
       IO.puts("Setup is not finished yet; nothing to copy.")
     else
+      if Files.windows?() or Files.mac?(), do: clear(cfg["copies"])
       {:ok, done} = create(state, cfg["copies"])
       IO.puts("Copy ready: " <> done)
       prune(cfg["copies"], cfg["keep"])
@@ -48,6 +48,13 @@ defmodule PerimetrCloud.Backup do
 
     for path <- Enum.drop(done, -keep), do: File.rm_rf!(path)
     :ok
+  end
+
+  # Windows has no guard: a killed service leaves its partial copy to the next run.
+  defp clear(copies) do
+    for ".partial-" <> tag = name <- File.ls!(copies),
+        tag?(tag),
+        do: File.rm_rf!(Path.join(copies, name))
   end
 
   @doc "Names of the finished copies, oldest first."
@@ -107,7 +114,7 @@ defmodule PerimetrCloud.Backup do
         format: @format,
         created: tag,
         revision: meta["revision"],
-        target: @target,
+        target: PerimetrCloud.System.target(),
         cluster: meta["cluster"],
         dirs: dirs ++ pending,
         files: record
@@ -134,7 +141,7 @@ defmodule PerimetrCloud.Backup do
 
     need!(
       meta["root"] == state and meta["cluster"] == Postgres.dbid(Path.join(state, "db")) and
-        meta["target"] == @target,
+        meta["target"] == PerimetrCloud.System.target(),
       "installation mismatch"
     )
 
@@ -276,12 +283,24 @@ defmodule PerimetrCloud.Backup do
     before = inode(source)
     sum = copy_file(source, Path.join([files, "db/pg_wal", name]))
 
+    # Windows has no inodes; there the address inside the file tells a reused one.
     need!(
-      before != nil and before == inode(source) and match?([@segment, _], sum),
+      before != nil and before == inode(source) and match?([@segment, _], sum) and
+        segment?(source, name),
       "WAL recycled during the copy; repeat it"
     )
 
     sum
+  end
+
+  # Every WAL file starts with its own address. A recycled one keeps that of its old name.
+  defp segment?(path, <<_::binary-8, log::binary-8, part::binary-8>>) do
+    address = String.to_integer(log, 16) * 0x100000000 + String.to_integer(part, 16) * @segment
+
+    case File.open(path, [:read, :raw, :binary], &:file.read(&1, 16)) do
+      {:ok, {:ok, <<_::binary-8, ^address::little-64>>}} -> true
+      _ -> false
+    end
   end
 
   @doc "All WAL files from the first to the last one."
@@ -336,7 +355,10 @@ defmodule PerimetrCloud.Backup do
   end
 
   # A helper program. Its input closes together with this one, whatever ends it.
-  defp guard(part, state) do
+  # On Windows the job of the service ends the database, see `clear/1` for the rest.
+  defp guard(part, state), do: if(Files.windows?(), do: nil, else: shell_guard(part, state))
+
+  defp shell_guard(part, state) do
     script = """
     read -r word
     [ "$word" = done ] && exit 0
@@ -354,6 +376,8 @@ defmodule PerimetrCloud.Backup do
       args: ["-c", script, "-", part, state]
     ])
   end
+
+  defp release(nil), do: :ok
 
   defp release(port) do
     if Port.info(port), do: Port.command(port, "done\n")
@@ -447,7 +471,12 @@ defmodule PerimetrCloud.Backup do
     )
 
     {:ok, manifest, digest} = verify(copy)
-    need!(manifest["target"] == @target, "copy belongs to another system")
+
+    need!(
+      manifest["target"] == PerimetrCloud.System.target(),
+      "copy belongs to another system"
+    )
+
     record = manifest["files"]
     total = Enum.sum_by(record, fn {_, [size, _]} -> size end)
     need!(free(parent) > total + @reserve, "not enough disk space to restore this copy")
@@ -572,8 +601,13 @@ defmodule PerimetrCloud.Backup do
 
   defp inode(path), do: with({:ok, info} <- File.stat(path), do: info.inode, else: (_ -> nil))
 
-  defp mark(path),
-    do: with({:ok, i} <- File.lstat(path), do: {i.inode, i.size, i.mtime}, else: (_ -> nil))
+  # Without inodes a replaced file can look the same, so Windows copies it again.
+  defp mark(path) do
+    case File.lstat(path) do
+      {:ok, i} -> if Files.windows?(), do: make_ref(), else: {i.inode, i.size, i.mtime}
+      _ -> nil
+    end
+  end
 
   defp inside?(path, folder), do: path == folder or String.starts_with?(path, folder <> "/")
 
@@ -593,8 +627,5 @@ defmodule PerimetrCloud.Backup do
   defp list!(folder), do: with({:ok, names} <- File.ls(folder), do: names, else: (_ -> []))
 
   @doc "Free bytes on the disk of this folder."
-  def free(folder) do
-    output = PerimetrCloud.System.run!("df", ["--output=avail", "-B1", "--", folder])
-    output |> String.split() |> List.last() |> String.to_integer()
-  end
+  defdelegate free(folder), to: PerimetrCloud.System, as: :free!
 end

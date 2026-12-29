@@ -6,7 +6,7 @@ defmodule PerimetrCloud.Office.Converter do
   open documents. We delete exactly the jobs that hold our input.
   """
   alias PerimetrCloud.Files
-  alias PerimetrCloud.Office.{Http, Jwt, Sandbox}
+  alias PerimetrCloud.Office.{Engine, Http, Jwt, Sandbox}
   require Logger
 
   # The engine names a job at random. Its input tells whose it is.
@@ -62,11 +62,14 @@ defmodule PerimetrCloud.Office.Converter do
   end
 
   defp forget(engine, kind, data) do
-    command = ["/bin/sh", "-c", @forget, "sh", kind, Files.sha256(data)]
-
     if File.dir?(engine.files) do
-      with {_, status} when status != 0 <- Sandbox.inside(engine.files, command),
+      with {_, status} when status != 0 <- forget(:os.type(), engine, kind, Files.sha256(data)),
            do: Logger.warning("Office: a converted file was not deleted from the engine")
     end
   end
+
+  defp forget({:unix, :linux}, engine, kind, sha256),
+    do: Sandbox.inside(engine.files, ["/bin/sh", "-c", @forget, "sh", kind, sha256])
+
+  defp forget(_, engine, kind, sha256), do: Engine.discard(engine, kind, sha256)
 end

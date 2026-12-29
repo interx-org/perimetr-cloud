@@ -4,6 +4,8 @@ defmodule PerimetrCloud.Office.VendorTest do
   alias PerimetrCloud.{Files, Refused}
   alias PerimetrCloud.Office.Vendor
 
+  @moduletag :linux
+
   @root "var/www/onlyoffice/documentserver"
 
   setup do
@@ -159,5 +161,16 @@ defmodule PerimetrCloud.Office.VendorTest do
     File.mkdir_p!(Path.join(ctx.home, "releases/cccccccccccc"))
     Vendor.prune(ctx.home)
     assert engines(ctx) == ["1.0.0-aaaaaaaaaaaa", "3.0.0-cccccccccccc", "notes"]
+  end
+
+  test "releases may stand apart from the data, and the present engine always stays", ctx do
+    for name <- ["1.0.0-aaaaaaaaaaaa", "2.0.0-bbbbbbbbbbbb", Vendor.name(), ".new-00"],
+        do: File.mkdir_p!(Path.join([ctx.home, "engine", name]))
+
+    previous = Path.join(ctx.top, "programs/releases/aaaaaaaaaaaa")
+    File.mkdir_p!(previous)
+    File.write!(Path.join(previous, "office-engine"), "1.0.0-aaaaaaaaaaaa\n")
+    Vendor.prune(ctx.home, Path.dirname(previous))
+    assert engines(ctx) == ["1.0.0-aaaaaaaaaaaa", Vendor.name()]
   end
 end

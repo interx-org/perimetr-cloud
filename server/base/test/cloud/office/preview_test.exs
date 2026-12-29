@@ -65,6 +65,7 @@ defmodule PerimetrCloud.Office.PreviewTest do
     end
   end
 
+  @tag :unix
   test "the engine draws a signed job and forgets exactly this one" do
     ctx = PerimetrCloud.OfficePrograms.setup()
     socket = Path.join(ctx.home, "e.sock")

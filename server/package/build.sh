@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds the server package and its install script from this checkout.
 #   server/package/build.sh OUTPUT_FOLDER [--url BASE]
-# Runs on our side only. Needs Docker, curl, unzip, xz and the network.
+# Runs on our side only. Needs Docker, curl, unzip, xz, dpkg-deb and the network.
 set -euo pipefail
 umask 077
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -18,6 +18,9 @@ cache=${PERIMETR_BUILD_CACHE:-$HOME/.cache/perimetr-build}
 elixir=hexpm/elixir@sha256:bd1b5148ad2d59acb23ec591357dca36e6061133081decba9ef7c24a8a556c21
 postgres=https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/18.7.0/embedded-postgres-binaries-linux-amd64-18.7.0.jar
 postgres_sha=10a1954a80519c634b59a9c452c3a4c5ea24c409fa0a65ba28b76f36157edecc
+# pg_dump and pg_restore are not in that build. The archive keeps versions that apt has dropped.
+client=pool/main/p/postgresql-18/postgresql-client-18_18.7-1.pgdg22.04%2B5_amd64.deb
+client_sha=c1473661308e16e154e4f2d7b5506562fab418a0f145cc2a7b4445394eab8fbd
 
 stop() { echo "Build failed: $1" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
@@ -53,6 +56,18 @@ unzip -q -p "$jar" postgres-linux-x86_64.txz | tar -xJ -C "$work/pg"
   for file in ./*.file; do mv "$file" "${file%.file}"; done
 )
 cp -r "$work/pg/bin" "$work/pg/lib" "$work/pg/share" "$root/postgres/"
+tools=$cache/postgres-client.deb
+if [ ! -f "$tools" ] || [ "$(sha "$tools")" != "$client_sha" ]; then
+  curl -fsSL --proto '=https' --retry 3 -o "$tools.part" "https://apt.postgresql.org/pub/repos/apt/$client" ||
+    curl -fsSL --proto '=https' --retry 3 -o "$tools.part" "https://apt-archive.postgresql.org/pub/repos/apt/$client"
+  [ "$(sha "$tools.part")" = "$client_sha" ] || stop "the PostgreSQL client does not match its pinned hash"
+  mv "$tools.part" "$tools"
+fi
+mkdir -p "$work/client" "$root/dump/bin"
+dpkg-deb --fsys-tarfile "$tools" | tar -x -C "$work/client"
+for tool in pg_dump pg_restore; do
+  install -m 700 "$work/client/usr/lib/postgresql/18/bin/$tool" "$root/dump/bin/$tool"
+done
 
 echo "2/4 Server application"
 docker pull -q "$elixir" >/dev/null

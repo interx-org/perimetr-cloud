@@ -10,6 +10,9 @@ defmodule PerimetrCloud.SystemTest do
   end
 
   describe "programs" do
+    # Its counterpart is windows_test.exs.
+    @describetag :unix
+
     test "do not see our environment and cannot wait for a terminal" do
       Elixir.System.put_env("PERIMETR_SECRET_78", "x")
       on_exit(fn -> Elixir.System.delete_env("PERIMETR_SECRET_78") end)
@@ -38,7 +41,9 @@ defmodule PerimetrCloud.SystemTest do
     end
 
     test "a missing program is an answer, not a crash" do
-      assert {_, 127} = System.run("/no/such/program", [])
+      # The shell of macOS says 126.
+      {_, status} = System.run("/no/such/program", [])
+      assert status in [126, 127]
     end
   end
 
@@ -107,6 +112,16 @@ defmodule PerimetrCloud.SystemTest do
     end
   end
 
+  test "free space is told for a folder and refused for a missing one", %{dir: dir} do
+    assert System.free!(dir) > 0
+    assert_raise Refused, fn -> System.free!(Path.join(dir, "missing")) end
+  end
+
+  @tag :unix
+  test "free memory is told in bytes" do
+    assert System.memory() in (16 * 1_048_576)..(1024 * 1_073_741_824)
+  end
+
   describe "package" do
     setup %{dir: dir} do
       File.mkdir_p!(Path.join(dir, "bin"))
@@ -136,12 +151,17 @@ defmodule PerimetrCloud.SystemTest do
     end
 
     test "for another system is refused", %{dir: dir} do
-      manifest(dir, %{}, "windows")
-      assert_raise Refused, fn -> System.package!(dir) end
+      all = ~w(ubuntu-amd64 windows-amd64 macos-arm64)
+      assert System.platform() in all
+
+      for target <- (all -- [System.platform()]) ++ ~w(windows ubuntu macos macos-amd64) do
+        manifest(dir, %{}, target)
+        assert_raise Refused, fn -> System.package!(dir) end
+      end
     end
   end
 
-  defp manifest(dir, files, target \\ "ubuntu-amd64") do
+  defp manifest(dir, files, target \\ System.platform()) do
     json = Jason.encode!(%{format: 1, version: "1.2.3", target: target, files: files})
     File.write!(Path.join(dir, "manifest.json"), json)
   end

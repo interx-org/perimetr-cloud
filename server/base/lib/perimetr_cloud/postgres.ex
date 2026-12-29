@@ -6,7 +6,7 @@ defmodule PerimetrCloud.Postgres do
   a password before the cluster files, the process and its socket were identified.
   """
   import PerimetrCloud.Refused, only: [need!: 2]
-  alias PerimetrCloud.{Files, Refused}
+  alias PerimetrCloud.{Files, Mac, Refused}
 
   @owner "perimetr_owner"
   @app "perimetr_base_qa"
@@ -129,6 +129,31 @@ defmodule PerimetrCloud.Postgres do
     args = ~w(-D db -m fast -t 45 -w stop)
     need!(control(state, "pg_ctl", args) == :ok, "the private database did not stop")
     :ok
+  end
+
+  @doc """
+  Stops a surviving postmaster of `home` on macOS when no other BEAM of `home` runs.
+
+  launchd has no control group or job object: a killed server (SIGKILL) leaves
+  its detached postmaster running, which would refuse the next start or stay
+  behind after removal.
+  """
+  def stop_orphan(home, beams \\ nil) do
+    if Files.mac?() do
+      beams = beams || Path.wildcard(Path.join(home, "releases/*/erts-*/bin/beam.smp"))
+      state = Path.join(home, "state")
+
+      with true <- beams != [] and Mac.running(beams) == [Elixir.System.pid()],
+           true <- File.exists?(Path.join(state, "cluster")),
+           port when is_integer(port) <- running_port(state) do
+        ident = state |> Path.join("cluster") |> Files.read!(40)
+        stop(state, port, ident)
+      else
+        _ -> :ok
+      end
+    else
+      :ok
+    end
   end
 
   @doc """
@@ -259,6 +284,14 @@ defmodule PerimetrCloud.Postgres do
   end
 
   defp owner?(data, pid, port) do
+    cond do
+      Files.windows?() -> ask?("serves", [own_program(data), "#{pid}", "#{port}"])
+      Files.mac?() -> Mac.serves?(data, pid, port)
+      true -> socket_owner?(data, pid, port)
+    end
+  end
+
+  defp socket_owner?(data, pid, port) do
     sockets =
       with {:ok, names} <- File.ls("/proc/#{pid}/fd") do
         for name <- names,
@@ -280,9 +313,11 @@ defmodule PerimetrCloud.Postgres do
   end
 
   defp lock!(data) do
-    lines = data |> Path.join("postmaster.pid") |> Files.read!(8192) |> String.split("\n")
+    lines =
+      data |> Path.join("postmaster.pid") |> Files.read!(8192) |> String.split(["\r\n", "\n"])
 
-    with [pid, ^data, started, port, _, "127.0.0.1", _, status | _] <- lines,
+    with [pid, folder, started, port, _, "127.0.0.1", _, status | _] <- lines,
+         true <- same_folder?(folder, data),
          "ready" <- String.trim(status),
          true <- pid =~ ~r/\A[1-9][0-9]{0,9}\z/ and started =~ ~r/\A[1-9][0-9]*\z/,
          {port, ""} when port in 1024..65535 <- Integer.parse(port),
@@ -293,11 +328,48 @@ defmodule PerimetrCloud.Postgres do
     end
   end
 
-  defp alive?(pid), do: File.dir?("/proc/#{pid}")
+  # Windows keeps the case of a name but does not distinguish it.
+  defp same_folder?(one, other) do
+    if Files.windows?() do
+      [one, other] = for path <- [one, other], do: String.replace(path, "\\", "/")
+      String.downcase(one) == String.downcase(other)
+    else
+      one == other
+    end
+  end
+
+  defp alive?(pid) do
+    cond do
+      Files.windows?() -> ask?("alive", ["#{pid}"])
+      Files.mac?() -> Mac.alive?(pid)
+      true -> File.dir?("/proc/#{pid}")
+    end
+  end
+
+  # Windows does not tell the working folder of a process. Every installation has
+  # its own copy of the programs, so the program file identifies it as well.
+  defp own_program(data),
+    do: "x" <> Base.encode64(Path.join(Path.dirname(data), "pg/bin/postgres.exe"))
+
+  defp ask?(question, args) do
+    case System.cmd(PerimetrCloud.System.helper(), [question | args], stderr_to_stdout: true) do
+      {_, 0} -> true
+      {_, 1} -> false
+      _ -> raise Refused, "the processes of the private database could not be examined"
+    end
+  end
 
   # Every database process works inside the data folder, so one survivor there
   # keeps the lock in force.
   defp foreign?(data, pid) do
+    cond do
+      Files.windows?() -> not ask?("holds", [own_program(data), "#{pid}"])
+      Files.mac?() -> not Mac.holds?(data, pid)
+      true -> no_process_in?(data, pid)
+    end
+  end
+
+  defp no_process_in?(data, pid) do
     own = Files.uid()
 
     not Enum.any?(File.ls!("/proc"), fn name ->
@@ -336,7 +408,9 @@ defmodule PerimetrCloud.Postgres do
       File.rm!(password)
     end
 
-    File.write!(Path.join(state, "db/postgresql.conf"), @settings, [:append])
+    # An ordinary fsync of macOS leaves the data in the cache of the disk.
+    flush = if Files.mac?(), do: "wal_sync_method = fsync_writethrough\n", else: ""
+    File.write!(Path.join(state, "db/postgresql.conf"), [@settings, flush], [:append])
     dbid(Path.join(state, "db"))
   end
 
@@ -400,11 +474,13 @@ defmodule PerimetrCloud.Postgres do
   defp control(state, name, args) do
     program = program!(Path.join(state, "pg"), name)
 
+    nothing = if Files.windows?(), do: "NUL", else: "/dev/null"
+
     env = [
       {"HOME", state},
       {"TMPDIR", state},
-      {"PGPASSFILE", "/dev/null"},
-      {"PGSERVICEFILE", "/dev/null"}
+      {"PGPASSFILE", nothing},
+      {"PGSERVICEFILE", nothing}
     ]
 
     log = Path.join(state, "pg-control.log")
@@ -416,7 +492,7 @@ defmodule PerimetrCloud.Postgres do
   end
 
   defp program!(folder, name) do
-    path = Path.join([folder, "bin", name])
+    path = Path.join([folder, "bin", if(Files.windows?(), do: name <> ".exe", else: name)])
 
     need!(
       Files.real?(path) and match?({:ok, %{type: :regular}}, File.lstat(path)),

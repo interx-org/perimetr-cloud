@@ -14,7 +14,35 @@ defmodule PerimetrCloud.CLITest do
       {"active\n", 0}
     end
 
+    def domain, do: "gui/501"
+
+    def launchctl(["print" | _] = args) do
+      tell({:launchctl, args})
+
+      if Application.get_env(:perimetr_base, :cli_loaded, true),
+        do: {"\tstate = running\n\truns = 1\n", 0},
+        else: {"Could not find service\n", 113}
+    end
+
+    def launchctl(["bootout" | _] = args) do
+      tell({:launchctl, args})
+      Application.put_env(:perimetr_base, :cli_loaded, false)
+      {"", 0}
+    end
+
+    def launchctl(["bootstrap" | _] = args) do
+      tell({:launchctl, args})
+      Application.put_env(:perimetr_base, :cli_loaded, true)
+      {"", 0}
+    end
+
+    def launchctl(args) do
+      tell({:launchctl, args})
+      {"", 0}
+    end
+
     def units, do: Application.fetch_env!(:perimetr_base, :cli_units)
+    def wait_ready(_, :site), do: Application.get_env(:perimetr_base, :cli_ready, :ok)
 
     defp tell(message) do
       send(:cli_test, message)
@@ -24,7 +52,7 @@ defmodule PerimetrCloud.CLITest do
 
   setup do
     Process.register(self(), :cli_test)
-    home = Path.join(System.tmp_dir!(), "cli-" <> Files.random(6))
+    home = System.tmp_dir!() |> Path.join("cli-" <> Files.random(6)) |> Path.expand()
     Files.mkdir!(home)
     for name <- ~w(copies units), do: File.mkdir!(Path.join(home, name))
     old = Application.get_env(:perimetr_base, :cloud)
@@ -34,6 +62,8 @@ defmodule PerimetrCloud.CLITest do
 
     on_exit(fn ->
       Application.put_env(:perimetr_base, :cloud, old)
+      Application.delete_env(:perimetr_base, :cli_ready)
+      Application.delete_env(:perimetr_base, :cli_loaded)
       File.rm_rf!(home)
     end)
 
@@ -107,12 +137,66 @@ defmodule PerimetrCloud.CLITest do
     file = Path.join(ctx.home, "other.deb")
     File.write!(file, "other")
     message = capture_io(:stderr, fn -> send(self(), elem(run(ctx, ["prepare", file]), 0)) end)
-    assert message =~ "5 of 557621524 bytes"
+    assert message =~ "5 of #{PerimetrCloud.Office.Vendor.source().size} bytes"
     assert_received 1
     refute_received {:systemctl, _}
     # Prepared already: the file is not even looked at.
     File.mkdir_p!(PerimetrCloud.Office.Vendor.folder(ctx.home))
     assert {0, _} = run(ctx, ["prepare", "/nowhere"])
+  end
+
+  test "a shared place is checked before the service restarts", ctx do
+    place = Path.join(ctx.home, "place")
+    settings = Path.join(ctx.home, "handover.json")
+
+    failed = fn argv, input ->
+      capture_io(:stderr, fn ->
+        capture_io([input: input], fn ->
+          send(self(), {:code, CLI.main(argv, home: ctx.home)})
+        end)
+      end)
+    end
+
+    assert failed.(["share", place], "") =~ "missing"
+    assert_received {:code, 1}
+    refute_received {:systemctl, _}
+
+    File.mkdir!(place)
+    # A service that does not start gets its earlier settings back.
+    Application.put_env(:perimetr_base, :cli_ready, {:error, "it stopped again and again"})
+    assert failed.(["share", place], "") =~ "again and again"
+    assert_received {:code, 1}
+    refute File.exists?(settings)
+    refute File.exists?(Path.join(ctx.home, "handover.key"))
+    Application.delete_env(:perimetr_base, :cli_ready)
+    flush()
+
+    assert {0, text} = run(ctx, ["share", place])
+    assert [code] = Regex.run(~r/[A-Z2-7]{4}(?:-[A-Z2-7]{4}){12}/, text)
+    assert_received {:systemctl, ["stop", "test-cloud.service"]}
+    assert_received {:systemctl, ["start", "test-cloud.service"]}
+    assert settings |> File.read!() |> Jason.decode!() == %{"place" => place}
+    {0, status} = run(ctx, ["status"])
+    assert status =~ place
+    refute status =~ code
+    flush()
+
+    # The other system has written nothing yet, or the code is not whole.
+    assert failed.(["join", place], code <> "\n") =~ "has not written"
+    assert_received {:code, 1}
+    assert failed.(["join", place], "abc\n") =~ "not the whole code"
+    assert_received {:code, 1}
+    assert {0, text} = run(ctx, ["accept"])
+    assert text =~ "nothing to accept"
+    refute_received {:systemctl, _}
+  end
+
+  defp flush do
+    receive do
+      _ -> flush()
+    after
+      0 -> :ok
+    end
   end
 
   test "mistakes give a plain message and an exit code", ctx do
@@ -134,7 +218,38 @@ defmodule PerimetrCloud.CLITest do
 
   test "help lists every command", ctx do
     {0, text} = run(ctx, ["help"])
-    for word <- ~w(status copy outside update uninstall logs), do: assert(text =~ word)
+
+    for word <- ~w(status copy outside share join accept update uninstall logs),
+        do: assert(text =~ word)
+
     refute text =~ "import"
+  end
+
+  test "status, logs, share and uninstall work through launchd without journalctl", ctx do
+    cloud = Application.get_env(:perimetr_base, :cloud)
+
+    Application.put_env(
+      :perimetr_base,
+      :cloud,
+      Keyword.put(cloud, :services, PerimetrCloud.Launchd)
+    )
+
+    plist = Path.join([ctx.home, "units", "ru.perimetr.test-cloud.plist"])
+    File.write!(plist, "<plist/>")
+    File.write!(Path.join(ctx.home, "service.log"), "first\nsecond\nthird\n")
+
+    assert {0, text} = run(ctx, ["status"])
+    assert text =~ ~r/Service:\s+active/
+    assert {0, "second\nthird\n"} = run(ctx, ["logs", "2"])
+
+    place = Path.join(ctx.home, "place")
+    File.mkdir!(place)
+    assert {0, _} = run(ctx, ["share", place])
+    assert_received {:launchctl, ["bootout", "gui/501/ru.perimetr.test-cloud"]}
+    assert_received {:launchctl, ["bootstrap", "gui/501", ^plist]}
+
+    assert {0, _} = run(ctx, ["uninstall"])
+    refute File.exists?(plist)
+    refute_received {:systemctl, _}
   end
 end

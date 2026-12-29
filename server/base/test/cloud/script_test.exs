@@ -1,6 +1,7 @@
 defmodule PerimetrCloud.ScriptTest do
   # install.sh as an administrator meets it, with fake programs around it.
   use ExUnit.Case, async: true
+  @moduletag :unix
   alias PerimetrCloud.Files
 
   @script Path.expand("../../../package/install.sh", __DIR__)

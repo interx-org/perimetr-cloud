@@ -7,8 +7,62 @@ defmodule PerimetrCloud.Update do
   changing it, so the previous build continues on the same data.
   """
   import PerimetrCloud.Refused, only: [need!: 2]
-  alias PerimetrCloud.{Files, Install, Refused, System}
+  alias PerimetrCloud.{Files, Install, Nightly, Refused, Runtime, System}
   alias PerimetrCloud.Office.Vendor
+
+  @request "service/update.json"
+  @failed "service/update-failed.txt"
+
+  @doc """
+  The same without systemd. The installer has replaced the programs and names both
+  builds in `service/update.json`; the starting service copies and moves its data.
+  With `back` the installer returns to the previous build, and the copy exists.
+  """
+  def take!(home, revision) do
+    path = Path.join(home, @request)
+    if File.exists?(path), do: take!(home, path, revision)
+    :ok
+  end
+
+  defp take!(home, path, revision) do
+    state = Path.join(home, "state")
+    old = revision!(state)
+
+    if old != revision do
+      asked = path |> Files.read!(4096) |> Jason.decode!()
+
+      need!(
+        asked["from"] == Install.build(old) and asked["to"] == Install.build(revision),
+        "the request of the installer names other builds"
+      )
+
+      Runtime.existing!(state, old)
+      # The reason of an earlier attempt; a return keeps it for the person.
+      unless asked["back"] == true, do: File.rm(Path.join(home, @failed))
+
+      # Before the first login there is nothing to lose.
+      unless asked["back"] == true or File.exists?(Path.join(state, "data/setup.code")) do
+        {:ok, copy} = System.part(:backup).create(state, Nightly.folder!(home))
+        IO.puts("Copy before the update: " <> Path.basename(copy))
+      end
+
+      set_revision!(state, [old], revision)
+    end
+
+    File.rm!(path)
+  rescue
+    error in Refused ->
+      failed!(home, error.message, __STACKTRACE__)
+
+    error ->
+      failed!(home, "the update failed: #{inspect(error.__struct__)}", __STACKTRACE__)
+  end
+
+  # The installer reads this and returns to the previous build.
+  defp failed!(home, message, trace) do
+    File.write(Path.join(home, @failed), message)
+    reraise Refused, [message: message], trace
+  end
 
   def run(cfg, revision) do
     state = Install.state(cfg)
@@ -23,8 +77,8 @@ defmodule PerimetrCloud.Update do
     need!(revision!(state) in builds, "the data belongs to another build")
     # Kept word for word: the previous build may have other unit files than ours.
     before = Install.units(cfg)
-    running = List.keymember?(before, ".service", 0)
-    if running, do: Install.systemctl!(["stop", Install.service(cfg)])
+    running = Install.installed?(before)
+    if running, do: Install.stop!(cfg)
 
     try do
       {:ok, copy} = System.part(:backup).create(state, cfg["copies"])
@@ -59,12 +113,12 @@ defmodule PerimetrCloud.Update do
 
   defp back!(cfg, state, builds, before, error) do
     reason = if is_exception(error, Refused), do: error.message, else: inspect(error.__struct__)
-    Install.host().systemctl(["stop", Install.service(cfg)])
+    Install.stop_quietly(cfg)
     set_revision!(state, builds, cfg["revision"])
     Install.put_units!(cfg, before)
 
     result =
-      if List.keymember?(before, ".service", 0) do
+      if Install.installed?(before) do
         Install.launch!(cfg)
         # The previous build may be older than the engine's own report.
         Install.host().wait_ready(cfg, :site)

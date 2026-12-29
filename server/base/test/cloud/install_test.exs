@@ -1,5 +1,6 @@
 defmodule PerimetrCloud.InstallTest do
   use ExUnit.Case, async: false
+  @moduletag :unix
   import ExUnit.CaptureIO
   alias PerimetrCloud.{Files, Install, Refused, Update}
 

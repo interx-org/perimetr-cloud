@@ -4,7 +4,7 @@ defmodule PerimetrCloud.Office.Relay do
   direction needs the rights of its session at that moment.
   """
   @behaviour WebSock
-  alias PerimetrCloud.Office.Rooms
+  alias PerimetrCloud.Office.{Link, Rooms}
 
   @watch 15_000
   @silence 150_000
@@ -40,13 +40,12 @@ defmodule PerimetrCloud.Office.Relay do
   # Waits for the engine's answer first, so nothing has to be held back.
   defp connect(%{engine: engine, path: path, headers: headers}) do
     options = [
-      hostname: "localhost",
       mode: :passive,
       protocols: [:http1],
       transport_opts: [timeout: 10_000, send_timeout: 30_000]
     ]
 
-    with {:ok, conn} <- Mint.HTTP.connect(:http, {:local, engine.socket}, 0, options),
+    with {:ok, conn} <- Link.connect(engine.socket, options),
          {:ok, conn, ref} <- Mint.WebSocket.upgrade(:ws, conn, path, headers),
          {:ok, conn, status, answer, first} <- answer(conn, ref, nil, []),
          {:ok, conn, ws} <- Mint.WebSocket.new(conn, ref, status, answer),

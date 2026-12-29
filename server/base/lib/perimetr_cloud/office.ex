@@ -7,7 +7,19 @@ defmodule PerimetrCloud.Office do
   document is refused with a text for the person.
   """
   use Supervisor
-  alias PerimetrCloud.Office.{Assets, Callback, Engine, Gateway, Pending, Rooms, Serial}
+
+  alias PerimetrCloud.Office.{
+    Assets,
+    Callback,
+    Container,
+    Engine,
+    Gateway,
+    Link,
+    Pending,
+    Rooms,
+    Serial
+  }
+
   require Logger
 
   @doc """
@@ -53,7 +65,9 @@ defmodule PerimetrCloud.Office do
 
     engine = %{
       home: opts.home,
+      package: opts[:package],
       programs: opts[:programs],
+      gateway: fn -> :persistent_term.get({__MODULE__, :gateway}) end,
       lost: &Rooms.engine_lost/0,
       ready: &Assets.reset/1,
       saved: &Rooms.saved?/0
@@ -89,21 +103,39 @@ defmodule PerimetrCloud.Office do
 
   @doc false
   # Only the engine and this user can reach the folder of this socket.
-  def start_inside(home) do
+  def start_inside(home), do: start_inside(:os.type(), home)
+
+  # A port has no owner, so whoever connects has to know the secret, see `Link`.
+  defp start_inside({:win32, _}, _) do
+    secret = Container.secret()
+    ways = [transport_module: Link, transport_options: [secret: fn -> secret end]]
+
+    with {:ok, pid} <- Bandit.start_link(inside({127, 0, 0, 1}, ways)) do
+      {:ok, {_, number}} = ThousandIsland.listener_info(pid)
+      :persistent_term.put({__MODULE__, :gateway}, {number, secret})
+      {:ok, pid}
+    end
+  end
+
+  defp start_inside(_, home) do
     Engine.prepare!(home)
     socket = Engine.gateway_socket(home)
     File.rm(socket)
 
-    Bandit.start_link(
+    Bandit.start_link(inside({:local, socket}, []))
+  end
+
+  defp inside(ip, more) do
+    [
       plug: Callback,
       scheme: :http,
-      ip: {:local, socket},
+      ip: ip,
       port: 0,
       startup_log: false,
       http_options: [compress: false, log_protocol_errors: false],
       http_2_options: [enabled: false],
-      thousand_island_options: [shutdown_timeout: 2_000]
-    )
+      thousand_island_options: [shutdown_timeout: 2_000] ++ more
+    ]
   end
 
   defp outside(opts) do

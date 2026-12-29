@@ -14,6 +14,7 @@ Full licence texts lie in the folder `licenses`.
 | Ecto, Ecto SQL, Postgrex, DBConnection | Apache-2.0 | `Apache-2.0.txt` |
 | libsctp 1 (lksctp-tools, from Debian 12) | LGPL-2.1 | `LGPL-2.1.txt` |
 | PostgreSQL 18.7 (build of zonky embedded-postgres-binaries) | PostgreSQL | `PostgreSQL.txt` |
+| pg_dump, pg_restore 18.7 (Ubuntu: build of apt.postgresql.org; Windows: build of EnterpriseDB) | PostgreSQL | `PostgreSQL.txt` |
 | OpenSSL 1.1 (in PostgreSQL) | OpenSSL and SSLeay | `OpenSSL-1.1.txt` |
 | ICU 60 (in PostgreSQL) | Unicode | `ICU.txt` |
 | libxml2, libxslt (in PostgreSQL) | MIT | `libxml2.txt`, `libxslt.txt` |

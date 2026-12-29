@@ -43,7 +43,6 @@ defmodule PerimetrCloud.RuntimeTest do
 
   setup %{tmp_dir: dir} do
     Process.flag(:trap_exit, true)
-    File.chmod!(dir, 0o700)
     Process.register(self(), :runtime_test)
     old = Application.get_env(:perimetr_base, :cloud)
     # The service clears these names; the other suites still need them.
@@ -58,7 +57,8 @@ defmodule PerimetrCloud.RuntimeTest do
       System.put_env(env)
     end)
 
-    home = Path.expand(dir)
+    home = Path.join(Path.expand(dir), "home")
+    Files.mkdir!(home)
     host = PerimetrCloud.System.suggest() || flunk("this test needs a private network address")
     port = pair()
     state = Path.join(home, "state")
@@ -71,7 +71,7 @@ defmodule PerimetrCloud.RuntimeTest do
         Jason.encode!(%{
           root: state,
           cluster: ident,
-          target: "ubuntu",
+          target: PerimetrCloud.System.target(),
           host: host,
           clients: host <> "/32",
           port: port,
@@ -138,7 +138,7 @@ defmodule PerimetrCloud.RuntimeTest do
     [master | _] =
       ctx.state |> Path.join("db/postmaster.pid") |> File.read!() |> String.split("\n")
 
-    System.cmd("/bin/kill", ["-9", master])
+    kill(master)
     assert_receive {:EXIT, ^pid, _}, 20_000
     # The next start gets over the lock that was left.
     {:ok, pid} = start(ctx)
@@ -154,7 +154,7 @@ defmodule PerimetrCloud.RuntimeTest do
           %{revision: String.duplicate("b", 40)},
           %{root: "/other"},
           %{cluster: "123"},
-          %{target: "windows"}
+          %{target: if(PerimetrCloud.System.target() == "ubuntu", do: "windows", else: "ubuntu")}
         ] do
       File.write!(
         path,
@@ -188,7 +188,17 @@ defmodule PerimetrCloud.RuntimeTest do
   defp start(ctx),
     do: Runtime.start_link(home: ctx.home, package: package!(), revision: @revision)
 
-  defp package!, do: System.get_env("PERIMETR_TEST_PACKAGE") || flunk("PERIMETR_TEST_PACKAGE")
+  defp package! do
+    path = System.get_env("PERIMETR_TEST_PACKAGE") || flunk("PERIMETR_TEST_PACKAGE")
+    Path.expand(path)
+  end
+
+  defp kill(pid) do
+    {_, 0} =
+      if Files.windows?(),
+        do: System.cmd("taskkill", ["/F", "/PID", pid], stderr_to_stdout: true),
+        else: System.cmd("/bin/kill", ["-9", pid])
+  end
 
   # Two neighbouring free ports outside the ranges other stands use.
   defp pair do

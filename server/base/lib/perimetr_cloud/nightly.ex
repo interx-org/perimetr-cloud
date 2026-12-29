@@ -1,0 +1,137 @@
+defmodule PerimetrCloud.Nightly do
+  @moduledoc """
+  The nightly copy of a server without systemd: the service makes it itself.
+
+  A copy is due when none was finished since the last 02:00 UTC, so a computer
+  that was off at night catches up. Failures are logged and tried again; they
+  never end the service. Where `config.json` exists a systemd timer does this.
+  """
+  use GenServer, shutdown: 15_000
+  alias PerimetrCloud.{Backup, Files, Install, Refused}
+  require Logger
+
+  @first 5 * 60 * 1000
+  @check 10 * 60 * 1000
+  @retry 60 * 60 * 1000
+  @keep 14
+  @hour ~T[02:00:00]
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+  @doc "Whether no copy of these names was made since the last 02:00 UTC."
+  def due?(names, now) do
+    today = DateTime.new!(DateTime.to_date(now), @hour)
+    since = if DateTime.compare(now, today) == :lt, do: DateTime.add(today, -1, :day), else: today
+    [since, now] = for time <- [since, now], do: Calendar.strftime(time, "%Y%m%dT%H%M%SZ")
+
+    not Enum.any?(names, fn name ->
+      Backup.tag?(name) and binary_part(name, 0, 16) >= since and binary_part(name, 0, 16) <= now
+    end)
+  end
+
+  @doc "The private folder of the copies; it is made when it is missing."
+  def folder!(home), do: ensure_folder!(folder(home))
+
+  defp ensure_folder!(copies) do
+    if File.exists?(copies), do: Files.private!(copies), else: Files.mkdir!(copies)
+    copies
+  end
+
+  defp folder(home), do: Path.join(home, "copies")
+
+  @impl true
+  def init(opts) do
+    home = opts[:home]
+
+    if external_timer?(home) do
+      :ignore
+    else
+      Process.flag(:trap_exit, true)
+      Process.send_after(self(), :check, opts[:copy_first] || @first)
+
+      {:ok,
+       %{
+         home: home,
+         check: opts[:copy_check] || @check,
+         retry: opts[:copy_retry] || @retry,
+         task: nil
+       }}
+    end
+  end
+
+  @impl true
+  def handle_info(:check, %{task: nil} = data) do
+    if settled?(data.home) and not external_timer?(data.home) and
+         due?(names(copies_of(data.home)), DateTime.utc_now()) do
+      {:ok, task} = Task.start_link(fn -> copy(data) end)
+      {:noreply, %{data | task: task}}
+    else
+      {:noreply, later(data, data.check)}
+    end
+  end
+
+  def handle_info({:EXIT, task, reason}, %{task: task} = data) when is_pid(task) do
+    wait = if reason == :normal, do: data.check, else: data.retry
+    {:noreply, later(%{data | task: nil}, wait)}
+  end
+
+  def handle_info(_, data), do: {:noreply, data}
+
+  # The next run removes what an interrupted copy leaves.
+  @impl true
+  def terminate(_, %{task: nil}), do: :ok
+
+  def terminate(_, %{task: task}) do
+    Process.exit(task, :kill)
+
+    receive do
+      {:EXIT, ^task, _} -> :ok
+    after
+      5000 -> :ok
+    end
+  end
+
+  defp later(data, wait) do
+    Process.send_after(self(), :check, wait)
+    data
+  end
+
+  defp copy(data) do
+    cfg = settings!(data.home)
+    ensure_folder!(cfg["copies"])
+    :ok = PerimetrCloud.System.part(:backup).scheduled(cfg)
+  rescue
+    error in Refused -> failed(error.message)
+    error -> failed(inspect(error.__struct__))
+  catch
+    :exit, _ -> failed("the database did not answer")
+  end
+
+  defp external_timer?(home),
+    do: Install.timer?() and File.exists?(Path.join(home, "config.json"))
+
+  defp copies_of(home) do
+    with {:ok, raw} <- File.read(Path.join(home, "config.json")),
+         {:ok, %{"copies" => copies}} when is_binary(copies) <- Jason.decode(raw) do
+      copies
+    else
+      _ -> folder(home)
+    end
+  end
+
+  defp settings!(home) do
+    if File.exists?(Path.join(home, "config.json")),
+      do: Install.load!(home),
+      else: %{"home" => home, "copies" => folder(home), "keep" => @keep}
+  end
+
+  defp failed(why) do
+    Logger.error("Nightly copy: not made: " <> why)
+    exit({:shutdown, :failed})
+  end
+
+  defp names(folder), do: with({:ok, names} <- File.ls(folder), do: names, else: (_ -> []))
+
+  defp settled?(home),
+    do: not Enum.any?(~w(setup.code RESTORE), &File.exists?(Path.join([home, "state/data", &1])))
+end

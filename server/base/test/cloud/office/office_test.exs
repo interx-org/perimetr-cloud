@@ -13,6 +13,8 @@ defmodule PerimetrCloud.OfficeTest do
   import PerimetrCloud.OfficeFixtures
   import ExUnit.CaptureLog
   @moduletag :capture_log
+  # The stand-in of the engine is a shell script behind a unix socket.
+  @moduletag :unix
 
   @prefix "/10.0.0-" <> String.duplicate("f", 32)
   @api "/web-apps/apps/api/documents/api.js"
@@ -533,6 +535,17 @@ defmodule PerimetrCloud.OfficeTest do
     # Kept in memory now.
     put(ctx, path, script("changed"))
     assert get(ctx, path).body == "sdk"
+  end
+
+  test "both systems pin the same files, each with the bytes of its own package", _ do
+    unix = Assets.pins({:unix, :linux})
+    windows = Assets.pins({:win32, :nt})
+    assert Map.keys(unix) == Map.keys(windows)
+    assert Enum.all?(Map.values(windows), &(&1 =~ ~r/\A[0-9a-f]{64}\z/))
+    # The vendor builds the scripts twice, with other line ends.
+    assert unix["/sdkjs/word/sdk-all-min.js"] != windows["/sdkjs/word/sdk-all-min.js"]
+    # We only change the build prefix there, which is not a part of the pin.
+    assert unix[@api] == windows[@api]
   end
 
   test "compressed files are checked unpacked", _ do

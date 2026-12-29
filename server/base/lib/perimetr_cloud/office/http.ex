@@ -1,5 +1,6 @@
 defmodule PerimetrCloud.Office.Http do
-  @moduledoc "HTTP requests to the engine through its unix socket."
+  @moduledoc "HTTP requests to the engine at its address, see `Link`."
+  alias PerimetrCloud.Office.Link
 
   @limit 100 * 1_048_576
   @timeout 35_000
@@ -13,7 +14,7 @@ defmodule PerimetrCloud.Office.Http do
   """
   def request(socket, method, path, headers \\ [], body \\ nil, opts \\ []) do
     timeout = left(opts, opts[:timeout] || @timeout)
-    options = [hostname: "localhost", mode: :passive, transport_opts: [timeout: timeout]]
+    options = [mode: :passive, transport_opts: [timeout: timeout]]
 
     with true <- timeout > 0 || {:error, :interrupted},
          {:ok, conn} <- connect(socket, options) do
@@ -33,7 +34,7 @@ defmodule PerimetrCloud.Office.Http do
   def header(headers, name), do: for({^name, value} <- headers, do: value)
 
   defp connect(socket, options) do
-    with {:error, _} <- Mint.HTTP.connect(:http, {:local, socket}, 0, options),
+    with {:error, _} <- Link.connect(socket, options),
          do: {:error, :interrupted}
   end
 

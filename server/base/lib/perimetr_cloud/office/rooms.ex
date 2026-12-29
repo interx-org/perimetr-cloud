@@ -11,8 +11,6 @@ defmodule PerimetrCloud.Office.Rooms do
 
   @registry Office.Registry
   @supervisor Office.RoomSupervisor
-  # The engine reaches us through its own loopback address, see start.sh.
-  @inside "http://127.0.0.1:8099"
 
   ## For the browser
 
@@ -210,9 +208,12 @@ defmodule PerimetrCloud.Office.Rooms do
 
   defp sign(engine, config, key, tag) do
     config =
-      put_in(config.document[:url], "#{@inside}/in/#{key}/#{tag}.#{config.document.fileType}")
+      put_in(
+        config.document[:url],
+        "#{engine.inside}/in/#{key}/#{tag}.#{config.document.fileType}"
+      )
 
-    config = put_in(config.editorConfig[:callbackUrl], "#{@inside}/out/#{key}/#{tag}")
+    config = put_in(config.editorConfig[:callbackUrl], "#{engine.inside}/out/#{key}/#{tag}")
     claims = Map.put(config, :exp, System.os_time(:second) + 600)
     Map.put(config, :token, Jwt.sign(claims, engine.key))
   end

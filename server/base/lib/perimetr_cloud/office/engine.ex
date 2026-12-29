@@ -7,11 +7,15 @@ defmodule PerimetrCloud.Office.Engine do
   `gateway.sock` leads back to us. Everything it writes is below `<home>/work`
   and is new for every start, like its signing key. An editor that ends is
   replaced; the documents that were open in it are told through `:lost`.
+
+  On Windows it runs in a container, see `Container`, and loopback ports with
+  secrets take the place of the two sockets. On macOS it is the sandbox of the
+  system, see `SandboxMac`.
   """
   use GenServer, shutdown: 60_000
   import PerimetrCloud.Refused, only: [need!: 2]
   alias PerimetrCloud.{Files, Refused}
-  alias PerimetrCloud.Office.{Http, Sandbox, Vendor}
+  alias PerimetrCloud.Office.{Container, Http, Sandbox, SandboxMac, Vendor}
   require Logger
 
   @table __MODULE__
@@ -26,9 +30,26 @@ defmodule PerimetrCloud.Office.Engine do
   # Where the editor keeps the files of open documents and of conversions.
   @cache "documentserver/App_Data/cache/files"
 
+  # The same as `@forget` of `Converter`, where there is no other program than node.
+  @discard """
+  const fs = require('fs'), path = require('path');
+  const [files, kind, wanted] = process.argv.slice(1);
+  for (const job of fs.readdirSync(files)) {
+    if (!job.startsWith('conv_')) continue;
+    const folder = path.join(files, job), file = path.join(folder, 'origin.' + kind);
+    try {
+      if (!fs.lstatSync(folder).isDirectory() || !fs.lstatSync(file).isFile()) continue;
+    } catch { continue; }
+    const found = require('crypto').createHash('sha256').update(fs.readFileSync(file));
+    if (found.digest('hex') === wanted) fs.rmSync(folder, {recursive: true});
+  }
+  """
+
   @doc """
   Options: `:home`, the functions `:ready`, `:lost` and `:saved` (is
-  everything on the Drive, so that the engine may end at once), and for tests
+  everything on the Drive, so that the engine may end at once), on Windows
+  `:gateway` (returns the port and the secret where we answer), `:package` (our
+  release; a missing editor is prepared from the file beside it), and for tests
   `:programs` (see `Sandbox`) and `:retry`.
   """
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -67,14 +88,17 @@ defmodule PerimetrCloud.Office.Engine do
   def gateway_socket(home), do: Path.join(run_dir(home), "gateway.sock")
 
   @doc "The folder of the sockets, the only one that both sides see."
-  def prepare!(home) do
-    dir = run_dir(home)
-    longest = gateway_socket(home)
+  def prepare!(home), do: prepare!(:os.type(), home)
 
-    need!(
-      byte_size(longest) <= 107,
-      "the installation path is too long: #{byte_size(longest) - 107} characters less are needed"
-    )
+  # There are no sockets, and the container must not get rights in a folder of ours.
+  defp prepare!({:win32, _}, home), do: Files.private!(home)
+
+  defp prepare!(_, home) do
+    dir = run_dir(home)
+    # What the address of a socket holds.
+    limit = if Files.mac?(), do: 103, else: 107
+    over = byte_size(gateway_socket(home)) - limit
+    need!(over <= 0, "the installation path is too long: #{over} characters less are needed")
 
     Files.private!(home)
     unless File.exists?(dir), do: File.mkdir!(dir)
@@ -130,12 +154,66 @@ defmodule PerimetrCloud.Office.Engine do
 
   @doc "Ends the editor of this installation and removes its files. Also after a crash."
   def cleanup(home, programs \\ %{}) do
-    case Sandbox.stop(home, programs) do
-      :ok -> File.rm_rf(work(home))
+    with :ok <- stop(home, programs), :ok <- erase(work(home)) do
+      :ok
+    else
       {:error, reason} -> Logger.warning("Office: the editor was not stopped: #{reason}")
     end
 
     :ok
+  end
+
+  defp stop(home, programs) do
+    cond do
+      windows?() -> Container.stop(home)
+      Files.mac?() -> stop_all(Path.wildcard(Path.join(home, "engine/*/app")))
+      true -> Sandbox.stop(home, programs)
+    end
+  end
+
+  # After an update the last editor ran from another folder.
+  defp stop_all(apps) do
+    Enum.find_value(apps, :ok, fn app ->
+      with :ok <- SandboxMac.stop(app), do: nil
+    end)
+  end
+
+  # The editor could have left links in its folder.
+  defp erase(folder) do
+    if windows?() do
+      Container.erase(folder)
+    else
+      File.rm_rf(folder)
+      :ok
+    end
+  end
+
+  defp unlimited(home, programs) do
+    cond do
+      windows?() -> Container.unlimited(home)
+      Files.mac?() -> SandboxMac.unlimited()
+      true -> Sandbox.unlimited(home, programs)
+    end
+  end
+
+  defp windows?, do: match?({:win32, _}, :os.type())
+
+  @doc """
+  Deletes the conversions of a file on Windows and macOS, by its type and SHA-256. The
+  editor could have put links into its folders, so this runs as confined as itself.
+  """
+  def discard(engine, kind, sha256), do: discard(:os.type(), engine, kind, sha256)
+
+  defp discard({:unix, :darwin}, %{home: home, files: files}, kind, sha256) do
+    places = [app: app(home), work: work(home)]
+    SandboxMac.once(places, ["-e", @discard, files, kind, sha256], merge: true)
+  end
+
+  defp discard({:win32, _}, %{home: home, files: files}, kind, sha256) do
+    args = for text <- [files, kind, sha256], do: "x" <> Base.encode64(text)
+    # The copy that `Container` made for the bridge.
+    program = Path.join(work(home), "perimetr-bridge.exe")
+    Container.once(home, [work: work(home)], [program, "discard" | args], merge: true)
   end
 
   # Told to stop, the editor exports what is open at once. It answers only half a
@@ -196,30 +274,82 @@ defmodule PerimetrCloud.Office.Engine do
     error -> {:error, inspect(error.__struct__)}
   end
 
+  # Takes minutes, once. The site works meanwhile.
+  defp supply!(_, nil), do: :ok
+
+  defp supply!(home, package) do
+    file = Vendor.supplied(package)
+
+    if not Vendor.ready?(home) and File.regular?(file) do
+      Logger.notice("Office: the editor is being prepared")
+      Vendor.prepare!(home, package, file)
+    end
+  end
+
   # Starts the editor, tells the owner when it is ready and returns when it ended.
   defp run!(%{home: home} = opts, owner) do
     programs = opts[:programs] || %{}
-    dir = prepare!(home)
+    prepare!(home)
+    supply!(home, opts[:package])
     need!(Vendor.ready?(home), "the editor is not installed; run install.sh again")
 
-    with {:error, reason} <- Sandbox.stop(home, programs),
+    with {:error, reason} <- stop(home, programs),
          do: raise(Refused, "the last editor could not be stopped: #{reason}")
 
+    work = work(home)
+    with {:error, reason} <- erase(work), do: raise(Refused, "old files stay: #{reason}")
+    Files.mkdir!(work)
+    lib = Path.join(work, "lib")
+    secrets = {Files.random(32), Files.random(32)}
+
+    launch =
+      cond do
+        windows?() -> &contained!/3
+        Files.mac?() -> &boxed!/3
+        true -> &sandboxed!/3
+      end
+
+    {port, place, settings} = launch.(opts, work, secrets)
+
+    try do
+      ready!(port, place.socket, secrets, "", now() + @ready)
+    after
+      # It was read or is useless now. The key does not stay on the disk.
+      File.rm(settings)
+    end
+
+    more = %{
+      home: home,
+      key: elem(secrets, 0),
+      prefix: prefix(place.socket),
+      files: Path.join([lib, @cache, "data"])
+    }
+
+    send(owner, {:up, self(), Map.merge(place, more), unlimited(home, programs)})
+    if windows?() and opts[:package], do: tidy(home, Path.dirname(opts[:package]))
+    ended(port)
+  end
+
+  # On Linux the update does this. Old files are no reason to stop a working editor.
+  defp tidy(home, releases) do
+    Vendor.prune(home, releases)
+  rescue
+    error -> Logger.warning("Office: an old editor stays: #{inspect(error.__struct__)}")
+  end
+
+  defp sandboxed!(%{home: home} = opts, work, secrets) do
+    dir = run_dir(home)
     socket = Path.join(dir, "engine.sock")
     File.rm(socket)
-    work = work(home)
-    File.rm_rf!(work)
     lib = Path.join(work, "lib")
-
-    for path <- [work, lib, Path.join(work, "log"), Path.join(work, "tmp")],
-        do: Files.mkdir!(path)
+    for path <- [lib, Path.join(work, "log"), Path.join(work, "tmp")], do: Files.mkdir!(path)
 
     for name <- [@cache, "documentserver/App_Data/docbuilder"],
         do: File.mkdir_p!(Path.join(lib, name))
 
-    [key, links] = [Files.random(32), Files.random(32)]
     settings = Path.join(work, "local.json")
-    Files.atomic!(settings, Jason.encode!(settings(key, links)))
+    fonts = "/var/www/onlyoffice/documentserver/core-fonts"
+    Files.atomic!(settings, Jason.encode!(settings(secrets, fonts, %{}, %{})))
 
     binds =
       Vendor.binds(home, settings) ++
@@ -227,34 +357,114 @@ defmodule PerimetrCloud.Office.Engine do
         ["--bind", Path.join(work, "log"), "/var/log/onlyoffice"] ++
         ["--bind", Path.join(work, "tmp"), "/tmp", "--bind", dir, "/run/perimetr"]
 
-    port = Sandbox.open(home, binds, ["/bin/bash", "-c", @script], programs)
+    port = Sandbox.open(home, binds, ["/bin/bash", "-c", @script], opts[:programs] || %{})
+    # See start.sh.
+    {port, %{socket: socket, inside: "http://127.0.0.1:8099"}, settings}
+  end
+
+  # The editor writes only to `work`. The sockets and `bridge.js` are beside it.
+  defp boxed!(%{home: home}, work, secrets) do
+    app = app(home)
+    config = Path.join(work, "config")
+    cache = Path.join([work, "lib", @cache])
+    temporary = Path.join(work, "tmp")
+    for path <- [cache, temporary], do: File.mkdir_p!(path)
+    File.cp_r!(Path.join(app, "config"), config)
+
+    settings = Path.join(config, "local.json")
+    json = settings(secrets, Path.join(app, "core-fonts"), %{}, %{folderPath: cache})
+    Files.atomic!(settings, Jason.encode!(json))
+
+    env = [
+      {"NODE_ENV", "production-mac"},
+      {"NODE_CONFIG_DIR", config},
+      {"NODE_DISABLE_COLORS", "1"},
+      {"APPLICATION_NAME", "ONLYOFFICE"},
+      {"TMPDIR", temporary}
+    ]
+
+    run = run_dir(home)
+    places = [app: app, work: work, run: run, cd: Path.join(app, "server/DocService"), env: env]
 
     try do
-      ready!(port, socket, {key, links}, "", now() + @ready)
-    after
-      # It was read or is useless now. The key does not stay on the disk.
-      File.rm(settings)
+      port = SandboxMac.open(places, ["sources/server.js"])
+      # See bridge.js.
+      {port, %{socket: Path.join(run, "engine.sock"), inside: "http://127.0.0.1:8099"}, settings}
+    rescue
+      error ->
+        File.rm(settings)
+        reraise error, __STACKTRACE__
     end
-
-    files = Path.join([lib, @cache, "data"])
-    engine = %{socket: socket, key: key, prefix: prefix(socket), files: files}
-    send(owner, {:up, self(), engine, Sandbox.unlimited(home, programs)})
-    ended(port)
   end
+
+  # Everything in `work` inherits its rights, which the container gets at the start.
+  defp contained!(%{home: home} = opts, work, secrets) do
+    app = app(home)
+    server = Path.join(app, "server")
+    config = Path.join(work, "config")
+    cache = Path.join([work, "lib", @cache])
+    File.mkdir_p!(cache)
+    File.cp_r!(Path.join(app, "config"), config)
+
+    [engine, inside] = free_ports()
+    settings = Path.join(config, "local.json")
+    listen = %{host: "127.0.0.1", port: engine}
+    storage = Container.device(home) <> "\\" <> native(Path.join("lib", @cache))
+
+    json =
+      settings(secrets, native(Path.join(app, "core-fonts")), listen, %{folderPath: storage})
+
+    # Node.js names the pipes of a child in a way that a container forbids, and then
+    # tries again forever. Without pipes the converter cannot end a child that takes
+    # too long (300 s), so Node.js does it earlier.
+    child = %{stdio: "ignore", timeout: 240_000}
+    json = put_in(json, [:FileConverter, :converter, :spawnOptions], child)
+    File.write!(settings, Jason.encode!(json))
+
+    root = System.fetch_env!("SystemRoot")
+    path = [Path.join(server, "FileConverter/bin"), Path.join(root, "System32"), root]
+
+    env = [
+      {"NODE_ENV", "production-windows"},
+      {"NODE_CONFIG_DIR", native(config)},
+      {"NODE_DISABLE_COLORS", "1"},
+      {"APPLICATION_NAME", "ONLYOFFICE"},
+      {"PKG_NATIVE_CACHE_PATH", native(Path.join(work, "cache"))},
+      {"PATH", Enum.map_join(path, ";", &native/1)}
+    ]
+
+    folder = Path.join(server, "DocService")
+    places = [work: work, app: app, cd: folder, env: env]
+    ways = [engine: engine, inside: inside, gateway: opts.gateway.()]
+    {port, address} = Container.open(home, places ++ ways, [Path.join(folder, "docservice.exe")])
+    {port, %{socket: address, inside: "http://127.0.0.1:#{inside}"}, settings}
+  end
+
+  defp free_ports do
+    ports = [Container.free_port(), Container.free_port()]
+    if Enum.uniq(ports) == ports, do: ports, else: free_ports()
+  end
+
+  defp native(path), do: String.replace(path, "/", "\\")
 
   defp work(home), do: Path.join(home, "work")
 
-  defp settings(key, links) do
+  # On Windows and macOS.
+  defp app(home), do: Path.join(Vendor.folder(home), "app")
+
+  defp settings({key, links}, fonts, listen, storage) do
     # The names contain the build, see `prefix/1`.
     forever = %{options: %{maxAge: "365d", immutable: true}}
-    fonts = "/var/www/onlyoffice/documentserver/core-fonts"
 
     %{
       services: %{
         CoAuthoring: %{
-          server: %{
-            static_content: Map.new(~w(/fonts /sdkjs /web-apps /dictionaries), &{&1, forever})
-          },
+          server:
+            Map.put(
+              listen,
+              :static_content,
+              Map.new(~w(/fonts /sdkjs /web-apps /dictionaries), &{&1, forever})
+            ),
           token: %{enable: %{browser: true, request: %{inbox: true, outbox: true}}},
           secret: Map.new(~w(inbox outbox session browser), &{&1, %{string: key}}),
           # It reaches us at its own loopback address, a private one.
@@ -262,7 +472,7 @@ defmodule PerimetrCloud.Office.Engine do
           utils: %{utils_common_fontdir: fonts}
         }
       },
-      storage: %{fs: %{secretString: links}},
+      storage: %{fs: Map.put(storage, :secretString, links)},
       FileConverter: %{converter: %{fontDir: fonts}}
     }
   end

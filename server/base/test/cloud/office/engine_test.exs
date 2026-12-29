@@ -3,6 +3,7 @@ Code.require_file("../office_programs.exs", __DIR__)
 
 defmodule PerimetrCloud.Office.EngineTest do
   use ExUnit.Case, async: false
+  alias PerimetrCloud.Files
   alias PerimetrCloud.Office.{Engine, Http, Jwt, Result, Sandbox, Vendor}
   import Bitwise
   import ExUnit.CaptureLog
@@ -41,6 +42,7 @@ defmodule PerimetrCloud.Office.EngineTest do
     end
   end
 
+  @tag :unix
   test "the socket folder is private, long paths are refused", ctx do
     dir = Engine.prepare!(ctx.home)
     assert band(File.stat!(dir).mode, 0o777) == 0o700
@@ -49,15 +51,18 @@ defmodule PerimetrCloud.Office.EngineTest do
     assert Engine.prepare!(ctx.home) == dir
     assert band(File.stat!(dir).mode, 0o777) == 0o700
 
+    # What the address of a socket holds.
+    limit = if Files.mac?(), do: 103, else: 107
+
     long =
       Path.join(
         ctx.home,
-        String.duplicate("x", 107 - byte_size(ctx.home) - byte_size("/run/gateway.sock") - 1)
+        String.duplicate("x", limit - byte_size(ctx.home) - byte_size("/run/gateway.sock") - 1)
       )
 
     File.mkdir!(long)
     File.chmod!(long, 0o700)
-    assert byte_size(Engine.gateway_socket(long)) == 107
+    assert byte_size(Engine.gateway_socket(long)) == limit
     assert Engine.prepare!(long)
     File.mkdir!(long <> "y")
     File.chmod!(long <> "y", 0o700)
@@ -72,6 +77,7 @@ defmodule PerimetrCloud.Office.EngineTest do
 
   defp starts(ctx), do: Enum.count(calls(ctx), &String.starts_with?(&1, "--user --scope"))
 
+  @tag :linux
   test "start, readiness, a key that never reaches a command line, loss and restart", ctx do
     test = self()
     socket = Path.join([ctx.home, "run", "engine.sock"])
@@ -161,6 +167,7 @@ defmodule PerimetrCloud.Office.EngineTest do
     refute log =~ key
   end
 
+  @tag :linux
   test "a start that fails has a reason, and its last words are kept without the key", ctx do
     File.touch!(Path.join(ctx.bin, "broken"))
 
@@ -180,6 +187,7 @@ defmodule PerimetrCloud.Office.EngineTest do
   end
 
   @tag :capture_log
+  @tag :linux
   test "without a prepared editor, or beside one that does not stop, nothing starts", ctx do
     File.touch!(Path.join(ctx.bin, "stuck"))
     start_supervised!(engine(ctx, %{retry: [60]}))
@@ -195,6 +203,31 @@ defmodule PerimetrCloud.Office.EngineTest do
     stop_supervised!(Engine)
   end
 
+  @tag :capture_log
+  @tag :unix
+  test "a missing editor is prepared from the file beside the releases", ctx do
+    File.rm_rf!(Vendor.folder(ctx.home))
+
+    programs =
+      System.tmp_dir!() |> Path.join("p" <> PerimetrCloud.Files.random(4)) |> Path.expand()
+
+    on_exit(fn -> File.rm_rf!(programs) end)
+    package = Path.join(programs, "releases/0123456789ab")
+    file = Vendor.supplied(package)
+    assert Path.dirname(file) == Path.join(programs, "editor")
+    File.mkdir_p!(package)
+    File.mkdir_p!(Path.dirname(file))
+    File.write!(file, "short")
+
+    # The check of the file is the first step of the preparation.
+    start_supervised!(engine(ctx, %{retry: [60], package: package}))
+    wait_for(fn -> Engine.status() != :starting end)
+    assert {:failed, "the package of the editor has 5 of " <> _} = Engine.status()
+    refute Vendor.ready?(ctx.home)
+    stop_supervised!(Engine)
+  end
+
+  @tag :linux
   test "a limit that this server does not keep is named", ctx do
     File.rm!(Path.join(ctx.bin, "group/cpu.max"))
 
@@ -211,6 +244,7 @@ defmodule PerimetrCloud.Office.EngineTest do
     assert log =~ "no limit for processor"
   end
 
+  @tag :linux
   test "the engine may send its last exports before it is stopped, but not forever", ctx do
     test = self()
     socket = Path.join([ctx.home, "run", "engine.sock"])
@@ -297,12 +331,14 @@ defmodule PerimetrCloud.Office.EngineTest do
 
     defp ok(length, body), do: "HTTP/1.1 200 OK\r\nContent-Length: #{length}\r\n\r\n" <> body
 
+    @tag :unix
     test "a whole answer", ctx do
       socket = raw(ctx, [ok(4, "data")])
       assert Result.read(socket, "/x?a=b") == {:ok, "data"}
       assert_received {:request, "GET /x?a=b HTTP/1.1\r\n" <> _}
     end
 
+    @tag :unix
     test "an interrupted read is repeated twice, then given up", ctx do
       socket = raw(ctx, [ok(4, "da"), "", ok(4, "data")])
       assert Result.read(socket, "/x") == {:ok, "data"}
@@ -310,6 +346,7 @@ defmodule PerimetrCloud.Office.EngineTest do
       assert Result.read(socket, "/x") == {:error, :interrupted}
     end
 
+    @tag :unix
     test "silence and the end of the window interrupt", ctx do
       socket = raw(ctx, [[ok(4, "da"), 1200, "ta"], ok(4, "data")])
       assert Result.read(socket, "/x", read: 1000) == {:ok, "data"}
@@ -321,6 +358,7 @@ defmodule PerimetrCloud.Office.EngineTest do
       assert Result.read(socket, "/x", read: 5000, whole: 100) == {:ok, "data"}
     end
 
+    @tag :unix
     test "refusals and odd answers are final", ctx do
       for answer <- [
             "HTTP/1.1 404 Not Found\r\nContent-Length: 1\r\n\r\nx",
@@ -360,6 +398,7 @@ defmodule PerimetrCloud.Office.EngineTest do
     end
   end
 
+  @tag :unix
   test "answers over the limit are refused", ctx do
     Engine.prepare!(ctx.home)
     socket = Path.join([ctx.home, "run", "engine.sock"])

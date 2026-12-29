@@ -2,6 +2,7 @@ Code.require_file("../office_fixtures.exs", __DIR__)
 
 defmodule PerimetrCloud.Office.PendingTest do
   use ExUnit.Case, async: true
+  alias PerimetrCloud.Files
   alias PerimetrCloud.Office.{Package, Pending}
   import Bitwise
   import PerimetrCloud.OfficeFixtures
@@ -45,8 +46,7 @@ defmodule PerimetrCloud.Office.PendingTest do
 
   test "a record of the Python version is read, and the same save has the same name", ctx do
     key!(ctx.state)
-    File.mkdir!(ctx.dir)
-    File.chmod!(ctx.dir, 0o700)
+    Files.mkdir!(ctx.dir)
     path = Path.join(ctx.dir, @old_name <> ".pending")
     File.write!(path, Base.decode64!(@old))
     assert Pending.inventory(ctx.state) == [path]
@@ -63,9 +63,14 @@ defmodule PerimetrCloud.Office.PendingTest do
 
   test "private files, one per logical save", ctx do
     {:ok, path} = write(ctx.state, "a")
-    assert band(File.stat!(ctx.dir).mode, 0o777) == 0o700
-    assert band(File.stat!(path).mode, 0o777) == 0o600
-    assert band(File.stat!(Path.join(ctx.state, "docs-recovery.key")).mode, 0o777) == 0o600
+    assert Files.private!(ctx.dir) == :ok
+
+    # On Windows the files inherit the access of the folder.
+    unless Files.windows?() do
+      assert band(File.stat!(path).mode, 0o777) == 0o600
+      assert band(File.stat!(Path.join(ctx.state, "docs-recovery.key")).mode, 0o777) == 0o600
+    end
+
     # Only the ZIP timestamps differ.
     data = docx("a", time: 99)
     {:ok, parts} = Package.parts("docx", data)

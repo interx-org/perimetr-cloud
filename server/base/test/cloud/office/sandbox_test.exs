@@ -1,6 +1,7 @@
 defmodule PerimetrCloud.Office.SandboxTest do
   # With the real bwrap and the real user manager of this computer.
   use ExUnit.Case, async: false
+  @moduletag :unix
   alias PerimetrCloud.Files
   alias PerimetrCloud.Office.Sandbox
 

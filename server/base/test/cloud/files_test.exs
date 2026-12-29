@@ -9,6 +9,8 @@ defmodule PerimetrCloud.FilesTest do
     %{dir: dir}
   end
 
+  # The Windows counterparts are in windows_files_test.exs.
+  @tag :unix
   test "a file is replaced whole, private and without leftovers", %{dir: dir} do
     path = Path.join(dir, "a.json")
     assert Files.atomic!(path, "one") == :ok
@@ -40,6 +42,7 @@ defmodule PerimetrCloud.FilesTest do
     refused(fn -> Files.read!(real) end)
   end
 
+  @tag :unix
   test "only an own folder with mode 0700 and no link on the way is private", %{dir: dir} do
     path = Path.join(dir, "state")
     assert Files.mkdir!(path) == :ok

@@ -14,7 +14,9 @@ defmodule PerimetrCloud.BackupTest do
       System.get_env("PERIMETR_TEST_PACKAGE") ||
         flunk("PERIMETR_TEST_PACKAGE: a folder with the unpacked postgres/")
 
-    top = Path.join(System.tmp_dir!(), "backup-" <> Files.random(6))
+    # Windows gives both paths with backslashes.
+    package = Path.expand(package)
+    top = System.tmp_dir!() |> Path.join("b" <> Files.random(4)) |> Path.expand()
     Files.mkdir!(top)
     on_exit(fn -> File.rm_rf!(top) end)
     state = Path.join(top, "state")
@@ -32,7 +34,7 @@ defmodule PerimetrCloud.BackupTest do
         meta = %{
           root: state,
           cluster: ident,
-          target: "ubuntu",
+          target: PerimetrCloud.System.target(),
           host: "192.168.1.9",
           clients: "192.168.1.9/32",
           port: 8443,
@@ -160,7 +162,7 @@ defmodule PerimetrCloud.BackupTest do
       Task.async(fn ->
         # The folder was read once, the database is being copied.
         wait_until(fn -> copied.(".partial-*/files/db/base") end)
-        Files.atomic!(pending.("replaced"), "second")
+        Files.atomic!(pending.("replaced"), "again")
         Files.atomic!(pending.("late"), "late")
         # The database is copied: this publication is not in it any more.
         wait_until(fn -> copied.(".partial-*/files/db/pg_wal/*") end)
@@ -179,7 +181,7 @@ defmodule PerimetrCloud.BackupTest do
     assert Backup.restore(copy, new, c.package) == :ok
     kept = &File.read(Path.join([new, "pending-docs", &1 <> ".pending"]))
     assert kept.("published") == {:ok, "first"}
-    assert kept.("replaced") == {:ok, "second"}
+    assert kept.("replaced") == {:ok, "again"}
     assert kept.("late") == {:ok, "late"}
     assert in_database(new, c.ident, &sql!(&1, "SELECT name FROM edits")) == []
   end
@@ -208,8 +210,12 @@ defmodule PerimetrCloud.BackupTest do
     assert receipt == %{"root" => new, "cluster" => c.ident, "manifest" => manifest}
 
     for {path, info} <- tree(new) ++ tree(c.out),
-        info.type != :symlink and not String.starts_with?(path, Path.join(new, "pg")),
+        not Files.windows?() and info.type != :symlink and
+          not String.starts_with?(path, Path.join(new, "pg")),
         do: assert((info.mode &&& 0o77) == 0, path)
+
+    for path <- [new, Path.join(new, "db"), Path.join(new, "data"), copy],
+        do: assert(Files.private!(path) == :ok)
   end
 
   test "a damaged, missing or added file is refused before anything is created", c do
@@ -268,7 +274,8 @@ defmodule PerimetrCloud.BackupTest do
     {:ok, copy} = Backup.create(c.state, c.out)
     assert_raise Refused, fn -> Backup.restore(copy, c.state, c.package) end
     path = Path.join(copy, "manifest.json")
-    File.write!(path, String.replace(File.read!(path), ~s("ubuntu"), ~s("windows")))
+    own = Jason.encode!(PerimetrCloud.System.target())
+    File.write!(path, String.replace(File.read!(path), own, ~s("another")))
     assert_raise Refused, ~r/system/, fn -> Backup.restore(copy, fresh(c, "w"), c.package) end
 
     assert_raise Refused, ~r/outside/, fn ->
@@ -319,6 +326,22 @@ defmodule PerimetrCloud.BackupTest do
     assert Postgres.running_port(c.state) == nil
   end
 
+  test "a WAL file with other contents than its name means there is no copy", c do
+    name = "0000000100000000000000FE"
+    path = Path.join([c.state, "db/pg_wal", name])
+    on_exit(fn -> File.rm(path) end)
+
+    reused = fn _, _ ->
+      File.write!(path, :binary.copy(<<0>>, 16 * 1024 * 1024))
+      [name]
+    end
+
+    assert_raise Refused, ~r/WAL recycled/, fn -> Backup.create(c.state, c.out, reused) end
+    assert File.ls!(c.out) == []
+  end
+
+  # On Windows the job of the service ends everything together.
+  @tag :unix
   test "a killed copy leaves no database running and no partial copy", c do
     # A program of its own, because the whole BEAM has to die.
     script = """
@@ -353,6 +376,9 @@ defmodule PerimetrCloud.BackupTest do
 
     for day <- 1..5, do: File.mkdir!(Path.join(c.out, "2026120#{day}T020000Z-0000000#{day}"))
     File.mkdir!(Path.join(c.out, "family photos"))
+    # Left by a service that was killed; on Linux the guard removes it at once.
+    cut = Path.join(c.out, ".partial-20261206T020000Z-00000006")
+    if Files.windows?(), do: File.mkdir_p!(Path.join(cut, "files"))
     text = capture_io(fn -> assert Backup.scheduled(cfg) == :ok end)
     assert [_, made] = Regex.run(~r/Copy ready: (.+)\n/, text)
 
@@ -363,6 +389,7 @@ defmodule PerimetrCloud.BackupTest do
            ]
 
     assert "family photos" in File.ls!(c.out)
+    refute File.exists?(cut)
   end
 
   defp wait_until(fun, left \\ 30_000) do

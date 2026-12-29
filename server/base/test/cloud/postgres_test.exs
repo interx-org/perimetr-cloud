@@ -2,6 +2,8 @@ defmodule PerimetrCloud.PostgresTest do
   use ExUnit.Case, async: true
   alias PerimetrCloud.{Files, Postgres, Refused}
 
+  # Its counterpart is windows_postgres_test.exs.
+  @moduletag :unix
   @moduletag :tmp_dir
 
   setup %{tmp_dir: dir} do
@@ -31,12 +33,7 @@ defmodule PerimetrCloud.PostgresTest do
     end
 
     test "is removed when its number now belongs to another user", %{data: data, dir: dir} do
-      other =
-        Enum.find(processes(), fn pid ->
-          pid != "1" and match?({:ok, %{uid: 0}}, File.stat("/proc/" <> pid))
-        end)
-
-      path = lock(data, other)
+      path = lock(data, foreigner())
       assert Postgres.running_port(dir) == nil
       assert Postgres.check_start_lock!(data) == :ok
       refute File.exists?(path)
@@ -93,7 +90,7 @@ defmodule PerimetrCloud.PostgresTest do
       {:ok, port} = Postgres.start(state, ident)
       on_exit(fn -> stop_quietly(state, ident) end)
       assert Postgres.running_port(state) == port
-      assert listeners(port) == ["0100007F"]
+      assert listeners(port) == ["127.0.0.1"]
       assert_raise Refused, fn -> Postgres.start(state, ident) end
 
       {:ok, conn} = Postgres.connect(state, port, ident)
@@ -111,6 +108,12 @@ defmodule PerimetrCloud.PostgresTest do
         """)
 
       assert flags == "falsefalsefalse"
+
+      # On macOS an ordinary fsync leaves the data in the cache of the disk.
+      if :os.type() == {:unix, :darwin} do
+        assert Postgrex.query!(conn, "SHOW wal_sync_method").rows == [["fsync_writethrough"]]
+      end
+
       GenServer.stop(conn)
 
       # Rights of the application role on the document store.
@@ -168,6 +171,43 @@ defmodule PerimetrCloud.PostgresTest do
 
       assert File.ls!(dir) == ["empty"]
     end
+
+    @tag :mac
+    test "stops an orphaned postmaster on macOS only when no other BEAM of that home runs", %{
+      dir: dir
+    } do
+      home = Path.join(dir, "home")
+      Files.mkdir!(home)
+      state = Path.join(home, "state")
+      ident = Postgres.create!(state, package!())
+      {:ok, port} = Postgres.start(state, ident)
+      on_exit(fn -> stop_quietly(state, ident) end)
+
+      [beam] = Path.wildcard("#{:code.root_dir()}/erts-*/bin/beam.smp")
+      erl = Path.join(to_string(:code.root_dir()), "bin/erl")
+
+      sibling =
+        Port.open({:spawn_executable, erl}, [
+          :binary,
+          args: ["-noshell", "-eval", "io:format(\"~s~n\", [os:getpid()]), timer:sleep(30000)."]
+        ])
+
+      assert_receive {^sibling, {:data, line}}, 10_000
+      other = String.trim(line)
+
+      on_exit(fn ->
+        System.cmd("/bin/kill", ["-9", other], stderr_to_stdout: true)
+      end)
+
+      assert Postgres.stop_orphan(home, [beam]) == :ok
+      assert Postgres.running_port(state) == port
+
+      System.cmd("/bin/kill", ["-9", other], stderr_to_stdout: true)
+      Process.sleep(100)
+
+      assert Postgres.stop_orphan(home, [beam]) == :ok
+      assert Postgres.running_port(state) == nil
+    end
   end
 
   defp package! do
@@ -186,7 +226,17 @@ defmodule PerimetrCloud.PostgresTest do
     path
   end
 
-  defp processes, do: Enum.filter(File.ls!("/proc"), &(&1 =~ ~r/\A\d+\z/))
+  # A process of the administrator, but not the first one.
+  defp foreigner do
+    {out, 0} = System.cmd("ps", ~w(-A -o pid= -o uid=))
+
+    Enum.find_value(String.split(out, "\n"), fn line ->
+      case String.split(line) do
+        [pid, "0"] when pid not in ["0", "1"] -> pid
+        _ -> nil
+      end
+    end)
+  end
 
   defp dead do
     {pid, 0} = System.cmd("/bin/sh", ["-c", "echo $$"])
@@ -194,19 +244,28 @@ defmodule PerimetrCloud.PostgresTest do
   end
 
   defp sleeper(dir) do
-    port = Port.open({:spawn_executable, "/usr/bin/sleep"}, args: ["30"], cd: dir)
+    port = Port.open({:spawn_executable, "/bin/sleep"}, args: ["30"], cd: dir)
     {:os_pid, pid} = Port.info(port, :os_pid)
     on_exit(fn -> System.cmd("/bin/kill", ["-9", "#{pid}"], stderr_to_stdout: true) end)
     Process.sleep(200)
     pid
   end
 
-  defp listeners(port) do
+  defp listeners(port), do: listeners(:os.type(), port)
+
+  defp listeners({:unix, :darwin}, port) do
+    {out, 0} = System.cmd("/usr/sbin/lsof", ~w(-w -nP -iTCP:#{port} -sTCP:LISTEN -Fn))
+
+    for "n" <> address <- String.split(out, "\n"),
+        do: String.replace_suffix(address, ":#{port}", "")
+  end
+
+  defp listeners(_, port) do
     wanted = port |> Integer.to_string(16) |> String.pad_leading(4, "0")
 
     for line <- "/proc/net/tcp" |> File.read!() |> String.split("\n"),
         [_, local, _, "0A" | _] <- [String.split(line)],
         [address, ^wanted] <- [String.split(local, ":")],
-        do: address
+        do: if(address == "0100007F", do: "127.0.0.1", else: address)
   end
 end

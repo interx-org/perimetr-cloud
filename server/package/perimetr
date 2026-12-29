@@ -19,10 +19,18 @@ case ${1-} in
     sh "$work/install.sh" --update --home "$home" "$@"
     exit
     ;;
-  prepare | install | copy | outside | uninstall)
+  prepare | install | copy | outside | share | join | accept | uninstall)
     # One change at a time, also when the nightly copy begins now.
-    exec 9>"$home/.lock"
-    flock -n 9 || { echo "Waiting for another operation"; flock 9; }
+    if [ -z "${PERIMETR_LOCKED-}" ]; then
+      if command -v flock >/dev/null 2>&1; then
+        exec 9>"$home/.lock"
+        flock -n 9 || { echo "Waiting for another operation"; flock 9; }
+      elif command -v lockf >/dev/null 2>&1; then
+        lockf -k -t 0 "$home/.lock" /usr/bin/true 2>/dev/null || echo "Waiting for another operation"
+        PERIMETR_LOCKED=1 exec lockf -k "$home/.lock" "$0" "$@"
+      fi
+    fi
+    unset PERIMETR_LOCKED
     ;;
 esac
 

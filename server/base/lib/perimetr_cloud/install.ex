@@ -10,16 +10,14 @@ defmodule PerimetrCloud.Install do
   """
   import PerimetrCloud.Refused, only: [need!: 2]
   alias PerimetrCloud.{Files, Postgres, Refused, System, TLS}
-  alias PerimetrCloud.Office.Sandbox
 
   @org "Периметр Облако"
-  @suffixes [".service", "-copy.service", "-copy.timer"]
-  # A socket address holds 107 bytes; this is the longest one below the home.
+  # A socket address holds 107 bytes (103 on macOS); this is the longest one below the home.
   @socket "/run/gateway.sock"
 
   def org, do: @org
   def state(cfg), do: Path.join(cfg["home"], "state")
-  def service(cfg), do: cfg["name"] <> ".service"
+  def service(cfg), do: services().service(cfg)
   def release(cfg), do: Path.join([cfg["home"], "releases", build(cfg["revision"])])
   def build(revision), do: String.slice(revision, 0, 12)
 
@@ -143,8 +141,8 @@ defmodule PerimetrCloud.Install do
     ip
   end
 
-  # systemd reads its own language in unit files, so only plain values go in.
-  defp check!(cfg) do
+  # systemd and plist files get plain values without characters of their own languages.
+  def check!(cfg) do
     for path <- [cfg["home"], cfg["copies"]],
         do:
           need!(
@@ -152,8 +150,10 @@ defmodule PerimetrCloud.Install do
             "use a folder path of plain Latin letters, digits and . _ + -"
           )
 
+    limit = if Files.mac?() or services() == PerimetrCloud.Launchd, do: 103, else: 107
+
     need!(
-      byte_size(cfg["home"] <> @socket) <= 107,
+      byte_size(cfg["home"] <> @socket) <= limit,
       "the folder path is too long for a local socket; choose a shorter --home"
     )
 
@@ -173,7 +173,7 @@ defmodule PerimetrCloud.Install do
       record = %{
         root: state(cfg),
         cluster: ident,
-        target: "ubuntu",
+        target: System.target(),
         host: cfg["ip"],
         clients: cfg["clients"],
         port: cfg["port"],
@@ -208,6 +208,8 @@ defmodule PerimetrCloud.Install do
       System.network!(opts[:ip] || meta["host"], opts[:clients] || meta["clients"])
 
     if ip != meta["host"], do: TLS.renew!(state, ip, force: true)
+    known = meta["addresses"]
+    meta = if known, do: %{meta | "addresses" => [ip | known -- [ip, meta["host"]]]}, else: meta
     meta = Map.merge(meta, %{"revision" => revision, "host" => ip, "clients" => clients})
     Files.atomic!(path, Jason.encode!(meta))
     meta
@@ -224,14 +226,91 @@ defmodule PerimetrCloud.Install do
       ca: Files.read!(Path.join(state(cfg), "ca.crt"), 16_384)
     }
 
+    # Several systems that work in turn, see PerimetrCloud.Handover.
+    data = if cfg["addresses"], do: Map.put(data, :addresses, cfg["addresses"]), else: data
     Files.atomic!(Path.join(cfg["home"], "connect.json"), Jason.encode!(data))
   end
 
   ## Service
 
-  def write_units!(cfg) do
+  def timer?, do: services().timer?()
+  def installed?(units), do: services().installed?(units)
+  def active(cfg), do: services().active(cfg)
+  def restarts(cfg), do: services().restarts(cfg)
+  def logs(cfg, lines), do: services().logs(cfg, lines)
+  def write_units!(cfg), do: services().write_units!(cfg)
+  def units(cfg), do: services().units(cfg)
+  def put_units!(cfg, texts), do: services().put_units!(cfg, texts)
+  def launch!(cfg), do: services().launch!(cfg)
+  def stop!(cfg), do: services().stop!(cfg)
+  def stop_quietly(cfg), do: services().stop_quietly(cfg)
+
+  @doc "Starts the service for good. Reports success only after it answered."
+  def start!(cfg) do
     check!(cfg)
-    program = Path.join(release(cfg), "bin")
+
+    need!(
+      host().linger?(),
+      "autostart needs one command of the administrator: " <>
+        "sudo loginctl enable-linger #{Elixir.System.get_env("USER", "$USER")}"
+    )
+
+    try do
+      write_units!(cfg)
+      services().enable!(cfg)
+      launch!(cfg)
+
+      with {:error, reason} <- host().wait_ready(cfg, :all) do
+        raise Refused,
+              "the service did not start: #{reason}; see: #{services().where_logs(cfg)}"
+      end
+
+      write_profile!(cfg)
+      save!(cfg)
+      services().after_start!(cfg)
+    rescue
+      error ->
+        services().cleanup_failed_start(cfg)
+        put_units!(cfg, [])
+        reraise error, __STACKTRACE__
+    end
+  end
+
+  def uninstall(cfg) do
+    services().uninstall(cfg)
+    IO.puts("Service removed. Documents and copies were kept in " <> cfg["home"])
+  end
+
+  def systemctl!(args) do
+    case host().systemctl(args) do
+      {output, 0} ->
+        String.trim(output)
+
+      {output, _} ->
+        detail = output |> String.trim() |> String.slice(-300..-1//1)
+        raise Refused, "systemctl #{Enum.join(args, " ")}: #{detail}"
+    end
+  end
+
+  def host, do: System.part(:host)
+  def services, do: System.part(:services, PerimetrCloud.Systemd)
+end
+
+defmodule PerimetrCloud.Systemd do
+  @moduledoc "The user service and the nightly timer on Ubuntu (`~/.config/systemd/user`)."
+  alias PerimetrCloud.{Files, Install, System}
+  alias PerimetrCloud.Office.Sandbox
+
+  @suffixes [".service", "-copy.service", "-copy.timer"]
+
+  def service(cfg), do: cfg["name"] <> ".service"
+  def timer?, do: true
+  def installed?(units), do: List.keymember?(units, ".service", 0)
+  def where_logs(cfg), do: "journalctl --user -u #{service(cfg)}"
+
+  def write_units!(cfg) do
+    Install.check!(cfg)
+    program = Path.join(Install.release(cfg), "bin")
 
     texts = [
       """
@@ -278,19 +357,17 @@ defmodule PerimetrCloud.Install do
     put_units!(cfg, Enum.zip(@suffixes, texts))
   end
 
-  @doc "The unit files as they are now, for `put_units!/2`."
   def units(cfg) do
     for suffix <- @suffixes,
-        {:ok, text} <- [File.read(Path.join(host().units(), cfg["name"] <> suffix))],
+        {:ok, text} <- [File.read(Path.join(Install.host().units(), cfg["name"] <> suffix))],
         do: {suffix, text}
   end
 
-  @doc "Makes exactly these unit files exist."
   def put_units!(cfg, texts) do
-    File.mkdir_p!(host().units())
+    File.mkdir_p!(Install.host().units())
 
     for suffix <- @suffixes do
-      path = Path.join(host().units(), cfg["name"] <> suffix)
+      path = Path.join(Install.host().units(), cfg["name"] <> suffix)
 
       case List.keyfind(texts, suffix, 0) do
         {_, text} -> Files.atomic!(path, text)
@@ -298,63 +375,49 @@ defmodule PerimetrCloud.Install do
       end
     end
 
-    systemctl!(["daemon-reload"])
+    Install.systemctl!(["daemon-reload"])
   end
 
-  @doc "Starts the service for good. Reports success only after it answered."
-  def start!(cfg) do
-    check!(cfg)
+  def enable!(cfg), do: Install.systemctl!(["enable", service(cfg)])
 
-    need!(
-      host().linger?(),
-      "autostart needs one command of the administrator: " <>
-        "sudo loginctl enable-linger #{Elixir.System.get_env("USER", "$USER")}"
-    )
+  def after_start!(cfg),
+    do: Install.systemctl!(["enable", "--now", cfg["name"] <> "-copy.timer"])
 
-    try do
-      write_units!(cfg)
-      systemctl!(["enable", service(cfg)])
-      launch!(cfg)
-
-      with {:error, reason} <- host().wait_ready(cfg, :all) do
-        raise Refused,
-              "the service did not start: #{reason}; see: journalctl --user -u #{service(cfg)}"
-      end
-
-      write_profile!(cfg)
-      save!(cfg)
-      systemctl!(["enable", "--now", cfg["name"] <> "-copy.timer"])
-    rescue
-      error ->
-        host().systemctl(["disable", "--now", service(cfg)])
-        put_units!(cfg, [])
-        reraise error, __STACKTRACE__
-    end
-  end
+  def cleanup_failed_start(cfg),
+    do: Install.host().systemctl(["disable", "--now", service(cfg)])
 
   def launch!(cfg) do
-    host().systemctl(["reset-failed", service(cfg)])
-    systemctl!(["start", service(cfg)])
+    Install.host().systemctl(["reset-failed", service(cfg)])
+    Install.systemctl!(["start", service(cfg)])
   end
+
+  def stop!(cfg), do: Install.systemctl!(["stop", service(cfg)])
+  def stop_quietly(cfg), do: Install.host().systemctl(["stop", service(cfg)])
 
   def uninstall(cfg) do
     for unit <- [cfg["name"] <> "-copy.timer", service(cfg)],
-        do: systemctl!(["disable", "--now", unit])
+        do: Install.systemctl!(["disable", "--now", unit])
 
     put_units!(cfg, [])
-    IO.puts("Service removed. Documents and copies were kept in " <> cfg["home"])
   end
 
-  def systemctl!(args) do
-    case host().systemctl(args) do
-      {output, 0} ->
-        String.trim(output)
+  def active(cfg) do
+    {active, _} = Install.host().systemctl(["is-active", service(cfg)])
+    String.trim(active)
+  end
 
-      {output, _} ->
-        detail = output |> String.trim() |> String.slice(-300..-1//1)
-        raise Refused, "systemctl #{Enum.join(args, " ")}: #{detail}"
+  def restarts(cfg) do
+    {text, _} =
+      Install.host().systemctl(["show", service(cfg), "-p", "NRestarts", "--value"])
+
+    case Integer.parse(text) do
+      {count, _} -> count
+      :error -> 0
     end
   end
 
-  def host, do: System.part(:host)
+  def logs(cfg, lines) do
+    args = ["--user", "-u", service(cfg), "-n", lines, "--no-pager"]
+    System.run!("journalctl", args)
+  end
 end

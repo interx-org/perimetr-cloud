@@ -652,8 +652,7 @@ defmodule PerimetrCloud.Office.RoomTest do
 
   test "a full disk is named, and the next export can succeed", ctx do
     p = open(ctx, "7")
-    File.mkdir!(Pending.dir(ctx.dir))
-    File.chmod!(Pending.dir(ctx.dir), 0o700)
+    PerimetrCloud.Files.mkdir!(Pending.dir(ctx.dir))
     filler = Path.join(Pending.dir(ctx.dir), "filler")
     {:ok, file} = :file.open(filler, [:write, :raw])
     :file.position(file, 2 * 1024 * 1_048_576)

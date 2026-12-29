@@ -47,18 +47,34 @@ defmodule PerimetrCloud.Files do
   end
 
   def sync_dir!(path) do
-    {:ok, dir} = :file.open(path, [:read, :raw, :directory])
+    # Windows flushes a folder only through a handle that may add to it; with :write
+    # Erlang opens the folder, but the flush is refused. Drivers for exFAT may refuse
+    # flushing a folder handle altogether after the file itself was flushed.
+    add = if windows?(), do: [:append], else: []
 
-    try do
-      :ok = :file.sync(dir)
-    after
-      :file.close(dir)
+    case :file.open(path, [:read, :raw, :directory | add]) do
+      {:ok, dir} ->
+        try do
+          case :file.sync(dir) do
+            :ok -> :ok
+            {:error, r} when r in [:einval, :enotsup, :eacces, :eperm] -> :ok
+            {:error, r} -> raise Refused, "cannot sync #{path}: #{:file.format_error(r)}"
+          end
+        after
+          :file.close(dir)
+        end
+
+      {:error, r} when r in [:einval, :enotsup, :eacces, :eperm] ->
+        :ok
+
+      {:error, r} ->
+        raise Refused, "cannot open #{path}: #{:file.format_error(r)}"
     end
   end
 
   def mkdir!(path) do
     case File.mkdir(path) do
-      :ok -> File.chmod!(path, 0o700)
+      :ok -> protect!(path)
       {:error, reason} -> raise Refused, "cannot create #{path}: #{:file.format_error(reason)}"
     end
 
@@ -69,11 +85,42 @@ defmodule PerimetrCloud.Files do
     info = lstat(path)
     need!(info != nil and info.type == :directory and real?(path), "not a plain folder: " <> path)
 
-    need!(
-      info.uid == uid() and band(info.mode, 0o7777) == 0o700,
-      "folder must belong to this user with mode 0700: " <> path
-    )
+    if windows?() do
+      need!(
+        folder("private", path),
+        "folder must be on a local NTFS disk and open only to this user: " <> path
+      )
+    else
+      need!(
+        info.uid == uid() and band(info.mode, 0o7777) == 0o700,
+        "folder must belong to this user with mode 0700: " <> path
+      )
+    end
   end
+
+  @doc "Closes a folder that somebody else made for this user, such as the installer."
+  def close!(path) do
+    protect!(path)
+    private!(path)
+  end
+
+  defp protect!(path) do
+    if windows?(),
+      do: need!(folder("protect", path), "cannot close the folder to others: " <> path),
+      else: File.chmod!(path, 0o700)
+  end
+
+  # Unix modes mean nothing on Windows: access is decided by the list on the folder.
+  defp folder(action, path) do
+    args = [action, "x" <> Base.encode64(path)]
+    match?({_, 0}, System.cmd(PerimetrCloud.System.helper(), args, stderr_to_stdout: true))
+  end
+
+  @doc false
+  def windows?, do: match?({:win32, _}, :os.type())
+
+  @doc false
+  def mac?, do: :os.type() == {:unix, :darwin}
 
   @doc "An absolute path without links or dots on the way."
   def real?(path) do
@@ -116,8 +163,12 @@ defmodule PerimetrCloud.Files do
   def random(bytes), do: Base.encode16(:crypto.strong_rand_bytes(bytes), case: :lower)
 
   def uid do
-    [_, uid] = Regex.run(~r/^Uid:\s+(\d+)/m, File.read!("/proc/self/status"))
-    String.to_integer(uid)
+    if mac?() do
+      PerimetrCloud.Mac.uid()
+    else
+      [_, uid] = Regex.run(~r/^Uid:\s+(\d+)/m, File.read!("/proc/self/status"))
+      String.to_integer(uid)
+    end
   end
 
   defp link?(path), do: match?(%{type: :symlink}, lstat(path))

@@ -180,11 +180,7 @@ defmodule PerimetrCloud.Office.Pending do
   end
 
   @doc "Free bytes for this user in the file system of a folder."
-  def free(dir) do
-    {output, 0} = PerimetrCloud.System.run("/usr/bin/df", ["-B1", "--output=avail", dir])
-    [_, value] = String.split(output, "\n", trim: true)
-    String.to_integer(String.trim(value))
-  end
+  defdelegate free(dir), to: PerimetrCloud.System, as: :free!
 
   defp settle(state, path) do
     whole =

@@ -121,10 +121,12 @@ defmodule PerimetrCloud.TLSTest do
   defp openssl(dir, args), do: System.cmd("openssl", args, cd: dir, stderr_to_stdout: true)
 
   defp verified?(dir, host) do
-    args = ~w(verify -x509_strict -CAfile ca.crt -verify_ip #{host} server.crt)
-    {_, code} = openssl(dir, args)
+    {_, code} = openssl(dir, ~w(verify -x509_strict -CAfile ca.crt server.crt))
+    [{_, der, _}] = dir |> Path.join("server.crt") |> File.read!() |> :public_key.pem_decode()
+    {:ok, address} = :inet.parse_ipv4strict_address(to_charlist(host))
 
-    code == 0 and
+    # The openssl of macOS cannot check an address.
+    code == 0 and :public_key.pkix_verify_hostname(der, ip: address) and
       key(dir, ~w(x509 -in server.crt -pubkey)) == key(dir, ~w(pkey -in server.key -pubout))
   end
 

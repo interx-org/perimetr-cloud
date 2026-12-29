@@ -1,2 +1,5 @@
 _build/
 deps/
+server/base/priv/perimetr-run.exe
+server/base/priv/perimetr-service.exe
+server/base/priv/perimetr-control.exe

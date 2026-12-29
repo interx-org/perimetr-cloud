@@ -5,6 +5,7 @@ defmodule PerimetrBase.Application do
   def start(_type, _args) do
     if Application.fetch_env!(:perimetr_base, :serve) do
       :ok = journal()
+      if System.get_env("PERIMETR_HOST") == "1", do: PerimetrCloud.Leash.hold()
       PerimetrCloud.Runtime.boot()
     else
       Supervisor.start_link([], strategy: :one_for_one)

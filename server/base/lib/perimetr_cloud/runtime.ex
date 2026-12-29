@@ -11,14 +11,18 @@ defmodule PerimetrCloud.Runtime do
   alias PerimetrCloud.{Files, Postgres, Refused, TLS}
 
   @status "status.json"
+  @new "service/new.json"
 
-  @doc "Entry point of the release. `<home>/releases/<revision>` is where it runs from."
+  @doc """
+  Entry point of the release. `<home>/releases/<revision>` is where it runs from.
+  The Windows service names another home, see native/perimetr-service.cs.
+  """
   def boot do
     package = Path.expand(System.fetch_env!("RELEASE_ROOT"))
-    home = home!(package)
 
     result =
       try do
+        home = home!(package, System.get_env("PERIMETR_HOME"))
         revision = PerimetrCloud.System.package!(package)
         start_link(home: home, package: package, revision: revision)
       rescue
@@ -37,6 +41,24 @@ defmodule PerimetrCloud.Runtime do
     Path.dirname(releases)
   end
 
+  @doc "The folder of the data: beside the releases, or `given`, apart from the programs."
+  def home!(package, nil), do: home!(package)
+
+  def home!(package, given) do
+    programs = home!(package)
+    home = Path.expand(given)
+
+    need!(
+      Path.type(given) == :absolute and File.dir?(home) and
+        not within?(home, programs) and not within?(programs, home),
+      "the folder of the data is missing or not apart from the programs"
+    )
+
+    home
+  end
+
+  defp within?(path, folder), do: List.starts_with?(Path.split(path), Path.split(folder))
+
   def start_link(opts) do
     {:ok, meta} = prepare(opts)
 
@@ -51,15 +73,63 @@ defmodule PerimetrCloud.Runtime do
   # Everything that can be refused without starting anything.
   defp prepare(opts) do
     state = Path.join(opts[:home], "state")
-    Files.private!(opts[:home])
+    new = new(opts[:home], state)
+    if new, do: Files.close!(opts[:home]), else: Files.private!(opts[:home])
     File.rm(Path.join(opts[:home], @status))
+    Postgres.stop_orphan(opts[:home])
+    PerimetrCloud.Handover.take!(opts[:home], opts[:package], opts[:revision])
+    if new, do: first!(new, state, opts)
+    PerimetrCloud.Update.take!(opts[:home], opts[:revision])
+    PerimetrCloud.Restore.take!(opts[:home], opts[:package], opts[:revision])
     meta = existing!(state, opts[:revision])
     PerimetrCloud.System.network!(meta["host"], meta["clients"])
     port = PerimetrCloud.System.check_port!(meta["port"])
     for p <- [port, port + 1], do: PerimetrCloud.System.free_port!(meta["host"], p)
     Postgres.install!(opts[:package], state)
     if TLS.renew!(state, meta["host"]), do: IO.puts("HTTPS certificate renewed under the same CA")
+    profile!(opts[:home], meta)
     {:ok, meta}
+  end
+
+  # Data taken from the other system brings its own authority, so the file is
+  # written at every start. Only the name of the organization is a setting.
+  defp profile!(home, meta) do
+    path = Path.join(home, "config.json")
+    known = if File.exists?(path), do: path |> Files.read!(8192) |> Jason.decode!(), else: %{}
+
+    PerimetrCloud.Install.write_profile!(%{
+      "home" => home,
+      "ip" => meta["host"],
+      "port" => meta["port"],
+      "addresses" => meta["addresses"],
+      "org" => known["org"]
+    })
+  end
+
+  # The installer on Windows runs as another user and only leaves the settings.
+  defp new(home, state) do
+    path = Path.join(home, @new)
+    if File.exists?(path) and not File.exists?(state), do: path
+  end
+
+  # The data of the other system, if there is any, was taken before this.
+  defp first!(path, state, opts) do
+    unless File.exists?(state) do
+      given = path |> Files.read!(4096) |> Jason.decode!()
+      need!(is_integer(given["port"]), "the settings of the installer are damaged")
+      ip = given["ip"] || PerimetrCloud.System.suggest()
+      need!(is_binary(ip), "this computer has no address in a private network yet")
+      clients = given["clients"] || PerimetrCloud.System.network_of(ip)
+      need!(is_binary(clients), "the network of the address #{ip} is unknown")
+      {ip, clients} = PerimetrCloud.System.network!(ip, clients)
+      port = PerimetrCloud.System.check_port!(given["port"])
+      for p <- [port, port + 1], do: PerimetrCloud.System.free_port!(ip, p)
+      cfg = %{"home" => opts[:home], "ip" => ip, "clients" => clients, "port" => port}
+      cfg = Map.put(cfg, "revision", opts[:revision])
+      PerimetrCloud.Install.create!(cfg, opts[:package])
+    end
+
+    File.rm!(path)
   end
 
   @doc "The record of an installation that belongs to exactly this folder and build."
@@ -69,7 +139,8 @@ defmodule PerimetrCloud.Runtime do
     cluster = state |> Path.join("cluster") |> Files.read!(40)
 
     need!(
-      meta["root"] == state and meta["target"] == "ubuntu" and is_integer(meta["port"]),
+      meta["root"] == state and meta["target"] == PerimetrCloud.System.target() and
+        is_integer(meta["port"]),
       "the data belongs to another installation"
     )
 
@@ -102,8 +173,11 @@ defmodule PerimetrCloud.Runtime do
     Supervisor.init(
       [
         {__MODULE__.Database, opts},
+        # Stops after the site and before the database.
+        {PerimetrCloud.Handover, opts},
         %{id: PerimetrBase, type: :supervisor, start: {__MODULE__, :start_base, [opts]}},
-        {__MODULE__.Engine, opts}
+        {__MODULE__.Engine, opts},
+        {PerimetrCloud.Nightly, opts}
       ],
       strategy: :one_for_all,
       max_restarts: 0
@@ -358,6 +432,7 @@ defmodule PerimetrCloud.Runtime.Engine do
 
     office().child_spec(%{
       home: opts[:home],
+      package: opts[:package],
       state: state,
       host: meta["host"],
       port: meta["port"] + 1,

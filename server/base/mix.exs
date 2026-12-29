@@ -4,7 +4,7 @@ defmodule PerimetrBase.MixProject do
   def project do
     [
       app: :perimetr_base,
-      version: "0.2.0",
+      version: "0.2.1",
       elixir: "~> 1.17",
       start_permanent: Mix.env() == :prod,
       releases: [perimetr_base: [include_erts: true]],
@@ -19,7 +19,7 @@ defmodule PerimetrBase.MixProject do
         {:ecto_sql, "~> 3.13"},
         {:postgrex, "~> 0.21"},
         {:jason, "1.4.5"},
-        {:mint, "1.12.1"},
+        {:mint, "1.12.2"},
         {:mint_web_socket, "1.0.6"}
       ]
     ]

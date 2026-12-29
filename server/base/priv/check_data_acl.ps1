@@ -18,7 +18,7 @@ function Assert-PrivateAcl($path, $directory) {
 
     $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
     if ($acl.AreAccessRulesProtected -ne $directory -or
-        $raw.Owner.Value -notin $allowed -or $null -eq $raw.DiscretionaryAcl) { throw 'acl' }
+        $raw.Owner.Value -notin $owners -or $null -eq $raw.DiscretionaryAcl) { throw 'acl' }
 
     $userAccess = $false
     foreach ($ace in $raw.DiscretionaryAcl) {
@@ -33,6 +33,8 @@ try {
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     if (!$user -or $user -eq 'S-1-5-18') { throw 'user' }
     $allowed = @($user, 'S-1-5-18')
+    # An elevated administrator creates files in the name of the group.
+    $owners = $allowed + 'S-1-5-32-544'
     $dir = $env:BASE_ACL_DIRECTORY
     if (![string]::Equals([IO.Path]::GetFullPath($dir), $dir, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'path'

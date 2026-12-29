@@ -12,6 +12,10 @@ defmodule PerimetrCloud.Office.Assets do
   @pins_path Path.join(__DIR__, "ui-static.json")
   @external_resource @pins_path
   @pins @pins_path |> File.read!() |> Jason.decode!()
+  # Only the files that the vendor's package for Windows has with other bytes.
+  @windows_path Path.join(__DIR__, "ui-static-windows.json")
+  @external_resource @windows_path
+  @windows_pins Map.merge(@pins, @windows_path |> File.read!() |> Jason.decode!())
 
   @table __MODULE__
   @largest 16 * 1_048_576
@@ -74,9 +78,13 @@ defmodule PerimetrCloud.Office.Assets do
 
   @doc "Takes other pins for tests."
   def start_link(pins) do
-    :persistent_term.put(__MODULE__, pins || @pins)
+    :persistent_term.put(__MODULE__, pins || pins(:os.type()))
     GenServer.start_link(__MODULE__, nil, name: __MODULE__)
   end
+
+  @doc "The SHA-256 of every pinned file in the package for this system."
+  def pins({:win32, _}), do: @windows_pins
+  def pins(_), do: @pins
 
   @doc "Forgets the files of the last engine and loads the large ones of this one."
   def reset(engine), do: GenServer.cast(__MODULE__, {:reset, engine})
@@ -265,6 +273,8 @@ defmodule PerimetrCloud.Office.Assets do
 
   @impl true
   def init(_) do
+    # Loading ahead is linked: it ends with the table, but its failure is not ours.
+    Process.flag(:trap_exit, true)
     :ets.new(@table, [:named_table, :public, read_concurrency: true])
     {:ok, %{sizes: %{}, warm: nil}, {:continue, :engine}}
   end
@@ -280,7 +290,7 @@ defmodule PerimetrCloud.Office.Assets do
   def handle_cast({:reset, engine}, s) do
     :ets.delete_all_objects(@table)
     if s.warm, do: Process.exit(s.warm, :kill)
-    warm = spawn(fn -> for path <- warm_paths(engine), do: read(engine, path, true) end)
+    warm = spawn_link(fn -> for path <- warm_paths(engine), do: read(engine, path, true) end)
     {:noreply, %{s | sizes: %{}, warm: warm}}
   end
 
@@ -288,6 +298,9 @@ defmodule PerimetrCloud.Office.Assets do
     :ets.insert(@table, [{key, file}, {{:used, key}, tick()}])
     {:noreply, trim(%{s | sizes: Map.put(s.sizes, key, byte_size(file.body))})}
   end
+
+  @impl true
+  def handle_info({:EXIT, _, _}, s), do: {:noreply, s}
 
   # Drops what was not used for the longest time.
   defp trim(%{sizes: sizes} = s) do
