@@ -1,13 +1,18 @@
-// The window of the owner on Windows: state of the server, its copies, restoring one of them.
+// The window and command line of the owner on Windows: state of the server, manual and
+// outside encrypted copies, restoring local or outside copies, handover, logs and update.
 // The folder of the data is closed to administrators too, so it is read and written in the
-// backup mode of robocopy. The work itself is done by the service, see PerimetrCloud.Restore
-// and PerimetrCloud.Handover.
+// backup mode of robocopy. The work itself is done by the service, see PerimetrCloud.Nightly,
+// PerimetrCloud.Outside, PerimetrCloud.Restore and PerimetrCloud.Handover.
 //   <programs>\control\perimetr-control.exe                 the window
-//   <programs>\control\perimetr-control.exe status          the same as text
-//   <programs>\control\perimetr-control.exe restore COPY    the same without questions
+//   <programs>\control\perimetr-control.exe status          address, version, documents, copies
+//   <programs>\control\perimetr-control.exe copy            make a copy now without stopping the server
+//   <programs>\control\perimetr-control.exe outside PLACE   send every nightly copy, encrypted, to PLACE
+//   <programs>\control\perimetr-control.exe restore COPY    restore a local copy or a .tar.gpg file (key on stdin)
 //   <programs>\control\perimetr-control.exe share PLACE     systems use the data in turn; prints the code
 //   <programs>\control\perimetr-control.exe join PLACE      another system; reads the code from the input
 //   <programs>\control\perimetr-control.exe accept          takes the unfinished data of the other system
+//   <programs>\control\perimetr-control.exe update          copy everything, then install the newest version
+//   <programs>\control\perimetr-control.exe logs [LINES]    the last messages of the service
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -15,7 +20,9 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
@@ -28,23 +35,72 @@ using System.Windows.Forms;
 
 static class Program
 {
+    const string Usage =
+        "Периметр Облако, сервер\r\n\r\n" +
+        "  perimetr-control.exe                  окно управления сервером\r\n" +
+        "  perimetr-control.exe status           адрес, версия, редактор, копии\r\n" +
+        "  perimetr-control.exe copy             сделать копию сейчас без остановки сервера\r\n" +
+        "  perimetr-control.exe outside ПАПКА    также шифровать ночные копии на другой диск\r\n" +
+        "  perimetr-control.exe restore КОПИЯ    восстановить копию или файл .tar.gpg (пароль со входа)\r\n" +
+        "  perimetr-control.exe share ПАПКА      поочерёдная работа систем; печатает код\r\n" +
+        "  perimetr-control.exe join ПАПКА       подключить другую систему (код со входа)\r\n" +
+        "  perimetr-control.exe accept           принять данные после аварийного выключения\r\n" +
+        "  perimetr-control.exe update           скачать, проверить и установить новую версию\r\n" +
+        "  perimetr-control.exe logs [СТРОК]     последние записи журнала службы";
+
+    [DllImport("kernel32.dll")]
+    static extern bool AttachConsole(int processId);
+
     [STAThread]
     static int Main(string[] args)
     {
+        if (args.Length > 0) AttachConsole(-1);
         try
         {
             var server = new Installed();
             if (args.Length == 0) return Window(server);
             var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
             output.AutoFlush = true;
+            if (args.Length == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h"))
+            {
+                output.WriteLine(Usage);
+                return 0;
+            }
             if (args.Length == 1 && args[0] == "status")
             {
                 output.WriteLine(server.Read().Text());
                 return 0;
             }
+            if (args.Length == 1 && args[0] == "copy")
+            {
+                string problem = server.Copy(output.WriteLine);
+                output.WriteLine(problem ?? "Готово");
+                return problem == null ? 0 : 1;
+            }
+            if (args.Length == 2 && args[0] == "outside")
+            {
+                string problem = server.Outside(args[1], output.WriteLine);
+                if (problem != null)
+                {
+                    output.WriteLine(problem);
+                    return 1;
+                }
+                output.WriteLine("Копии вне сервера: " + Path.GetFullPath(args[1]));
+                output.WriteLine("Пароль внешних копий (сохраните отдельно от сервера): " + (server.OutsideKey() ?? ""));
+                return 0;
+            }
             if (args.Length == 2 && args[0] == "restore")
             {
-                string problem = server.Restore(args[1], output.WriteLine);
+                string problem;
+                if (!server.Read().Copies.Contains(args[1]) && File.Exists(args[1]))
+                {
+                    string key = Console.In.ReadLine() ?? "";
+                    problem = server.RestoreArchive(args[1], key, output.WriteLine);
+                }
+                else
+                {
+                    problem = server.Restore(args[1], output.WriteLine);
+                }
                 output.WriteLine(problem ?? "Готово");
                 return problem == null ? 0 : 1;
             }
@@ -63,6 +119,29 @@ static class Program
                 output.WriteLine(problem ?? "Готово");
                 return problem == null ? 0 : 1;
             }
+            if ((args.Length == 1 || args.Length == 2) && args[0] == "logs")
+            {
+                int lines = 200;
+                if (args.Length == 2 && (!int.TryParse(args[1], out lines) || lines < 1 || lines > 100000))
+                {
+                    output.WriteLine("Укажите число строк от 1 до 100000.");
+                    return 2;
+                }
+                output.WriteLine(server.LogLines(lines));
+                return 0;
+            }
+            if ((args.Length == 1 || (args.Length == 3 && args[1] == "--url")) && args[0] == "update")
+            {
+                string url = args.Length == 3 ? args[2] : Installed.DefaultUpdateUrl;
+                string problem = server.Update(url, true, output.WriteLine);
+                if (problem != null)
+                {
+                    output.WriteLine(problem);
+                    return 1;
+                }
+                return 0;
+            }
+            output.WriteLine(Usage);
             return 2;
         }
         catch (Exception error)
@@ -90,7 +169,8 @@ static class Program
 
 class State
 {
-    public string Service, Address, Code, Failure;
+    public string Service, Address, Version, Documents, Code, Failure, CopyFailure;
+    public string OutsideTarget, OutsideLast;
     // The shared place of two systems; the unfinished data of the other one, and when it was written.
     public string Place, Waiting, WaitingTime, PlaceFailure;
     public bool Answers;
@@ -102,13 +182,23 @@ class State
         return Service == "Running" ? "Сервер запускается или не отвечает" : "Сервер остановлен";
     }
 
+    public string OutsideSummary()
+    {
+        if (OutsideTarget == null) return "не настроены (поломка диска уничтожит и копии)";
+        return (OutsideLast ?? "пока нет") + " в " + OutsideTarget;
+    }
+
     // The code itself is shown only in the window.
     public string Text()
     {
         var text = new StringBuilder();
         text.AppendLine(Summary());
         text.AppendLine("Адрес: " + (Address ?? "неизвестен"));
+        if (Version != null) text.AppendLine("Версия: " + Version);
+        text.AppendLine("Редактор документов: " + (Documents ?? "остановлен"));
         text.AppendLine("Код входа ожидает владельца: " + (Code == null ? "нет" : "да"));
+        text.AppendLine("Копии вне сервера: " + OutsideSummary());
+        if (CopyFailure != null) text.AppendLine("Последняя операция копирования не выполнена: " + CopyFailure);
         if (Failure != null) text.AppendLine("Последнее восстановление не выполнено: " + Failure);
         if (Place != null) text.AppendLine("Общая папка систем: " + Place);
         if (Waiting != null) text.AppendLine("Другая система не завершила работу, её последние данные от " + WaitingTime);
@@ -119,8 +209,14 @@ class State
     }
 }
 
+class UpdateManifest
+{
+    public string Version, Build, FileName, Sha256, Url;
+}
+
 class Installed
 {
+    public const string DefaultUpdateUrl = "https://github.com/interx-org/perimetr-cloud/releases/latest/download";
     static readonly Regex Tag = new Regex(@"\\(\d{8}T\d{6}Z-[0-9a-f]{8})\\?\s*$");
     public readonly string Name;
     readonly string programs, data, service;
@@ -134,6 +230,24 @@ class Installed
         Name = name.Groups[1].Value;
         data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), Name);
         service = Path.Combine(data, "service");
+        CleanOldSelf();
+    }
+
+    void CleanOldSelf()
+    {
+        try
+        {
+            string old = Path.Combine(programs, "control", "perimetr-control.old");
+            if (File.Exists(old)) File.Delete(old);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    public string CurrentBuild()
+    {
+        string path = Path.Combine(programs, "service", "release");
+        return File.Exists(path) ? File.ReadAllText(path, Encoding.UTF8).Trim() : null;
     }
 
     public State Read()
@@ -143,8 +257,17 @@ class Installed
         catch (InvalidOperationException) { state.Service = "Missing"; }
         state.Address = Address();
         state.Answers = state.Address != null && Answers(state.Address);
+        state.Version = CurrentBuild();
+        state.Documents = ReadDocuments(state.Answers);
         state.Code = Closed(Path.Combine(data, "state", "data"), "setup.code");
         state.Failure = Closed(service, "restore-failed.txt");
+        state.CopyFailure = Closed(service, "copy-failed.txt");
+        state.OutsideTarget = Field(Closed(data, "config.json"), "outside");
+        if (state.OutsideTarget != null)
+        {
+            string sent = Closed(data, "outside.json");
+            state.OutsideLast = Field(sent, "target") == state.OutsideTarget ? (Field(sent, "name") ?? "пока нет") : "пока нет";
+        }
         state.Place = Field(Closed(data, "handover.json"), "place");
         string waiting = Closed(service, "handover-waiting.json");
         state.Waiting = Field(waiting, "digest");
@@ -162,18 +285,77 @@ class Installed
         return state;
     }
 
+    string ReadDocuments(bool active)
+    {
+        if (!active) return "остановлен";
+        string status = Closed(data, "status.json");
+        string office = Field(status, "office");
+        if (office == "ready") return "готов";
+        if (office == "failed")
+        {
+            string why = Field(status, "reason");
+            return why == null ? "недоступен" : "недоступен (" + why + ")";
+        }
+        return "запускается";
+    }
+
     public string Log()
     {
         string text = Closed(service, "service.log") ?? "Журнал пуст.";
         return text.Length > 60000 ? text.Substring(text.Length - 60000) : text;
     }
 
+    public string LogLines(int count)
+    {
+        string text = Closed(service, "service.log");
+        if (string.IsNullOrEmpty(text)) return "Журнал пуст.";
+        string[] all = text.Replace("\r\n", "\n").Split('\n');
+        int start = Math.Max(0, all.Length - count);
+        var part = new List<string>();
+        for (int i = start; i < all.Length; i++) part.Add(all[i]);
+        return string.Join(Environment.NewLine, part.ToArray());
+    }
+
+    public string Copy(Action<string> tell)
+    {
+        var state = Read();
+        if (state.Service != "Running" || !state.Answers) return "Сначала запустите сервер.";
+        if (state.Code != null) return "Сначала завершите первый вход владельца.";
+        return AskOnline("{\"action\":\"copy\"}", "Создаётся резервная копия (сервер продолжает работу)", "Копия не создана. Причина: ", tell);
+    }
+
+    public string Outside(string place, Action<string> tell)
+    {
+        var state = Read();
+        if (state.Service != "Running" || !state.Answers) return "Сначала запустите сервер.";
+        if (state.Code != null) return "Сначала завершите первый вход владельца.";
+        if (!Path.IsPathRooted(place) || !Directory.Exists(place)) return "Такой папки нет.";
+        place = Path.GetFullPath(place);
+        GrantServiceModify(place);
+        return AskOnline("{\"action\":\"outside\",\"target\":" + Json(place) + "}",
+            "Создаётся и шифруется первая внешняя копия (сервер продолжает работу)",
+            "Внешние копии не настроены. Причина: ", tell);
+    }
+
+    public string OutsideKey() { return Closed(data, "copies.key"); }
+
     // Returns the reason of a failure, or null.
     public string Restore(string copy, Action<string> tell)
     {
         if (!Read().Copies.Contains(copy)) return "Такой копии нет.";
-        return Ask("restore.json", "{\"copy\":\"" + copy + "\"}", "restore-failed.txt",
+        return Ask("restore.json", "{\"copy\":\"" + copy + "\"}", null, "restore-failed.txt",
             "Копия проверяется и восстанавливается", "Копия не восстановлена, прежние данные на месте. Причина: ", tell);
+    }
+
+    public string RestoreArchive(string archivePath, string key, Action<string> tell)
+    {
+        if (string.IsNullOrWhiteSpace(archivePath) || !File.Exists(archivePath)) return "Файл внешней копии не найден.";
+        if (string.IsNullOrWhiteSpace(key)) return "Введите пароль шифрования внешних копий.";
+        string full = Path.GetFullPath(archivePath);
+        string json = "{\"archive\":\"outside-restore.tar.gpg\",\"key\":" + Json(key.Trim()) + "}";
+        return Ask("restore.json", json, () => StageFile(full, "outside-restore.tar.gpg"), "restore-failed.txt",
+            "Внешняя копия расшифровывается, проверяется и восстанавливается",
+            "Копия не восстановлена, прежние данные на месте. Причина: ", tell);
     }
 
     // The first system gives no code, the second one gives the code of the first.
@@ -181,6 +363,179 @@ class Installed
     {
         if (!Path.IsPathRooted(place) || !Directory.Exists(place)) return "Такой папки нет.";
         place = Path.GetFullPath(place);
+        GrantServiceModify(place);
+        string json = "{\"place\":" + Json(place) + (code == null ? "" : ",\"code\":" + Json(code.Trim())) + "}";
+        return Ask("handover-request.json", json, null, "handover-failed.txt", "Общая папка проверяется",
+            "Настройка не изменена. Причина: ", tell);
+    }
+
+    public string SharedCode() { return Closed(service, "handover-code.txt"); }
+
+    public string Accept(string digest, Action<string> tell)
+    {
+        return Ask("handover-request.json", "{\"accept\":" + Json(digest) + "}", null, "handover-failed.txt",
+            "Данные другой системы загружаются", "Данные не взяты. Причина: ", tell);
+    }
+
+    public UpdateManifest CheckUpdate(string baseUrl, out string problem)
+    {
+        problem = null;
+        string clean = (baseUrl ?? DefaultUpdateUrl).Trim().TrimEnd('/', '\\');
+        string json = null;
+        if (Directory.Exists(clean))
+        {
+            string local = Path.Combine(clean, "latest-windows.json");
+            if (!File.Exists(local)) { problem = "В папке обновления нет latest-windows.json."; return null; }
+            json = File.ReadAllText(local, Encoding.UTF8);
+        }
+        else if (clean.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            string tempDir = MakeSystemTemp();
+            try
+            {
+                string file = Path.Combine(tempDir, "latest-windows.json");
+                var res = Run("curl.exe", "-fsSL --proto \"=https\" --retry 3 -m 30 -o " + Quote(file) + " " + Quote(clean + "/latest-windows.json"));
+                if (res.Item1 != 0 || !File.Exists(file))
+                {
+                    problem = "Не удалось проверить обновление. Проверьте интернет и повторите.";
+                    return null;
+                }
+                json = File.ReadAllText(file, Encoding.UTF8);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); } catch (IOException) { }
+            }
+        }
+        else
+        {
+            problem = "Адрес обновления должен начинаться с https:// или указывать на локальную папку.";
+            return null;
+        }
+
+        var info = new UpdateManifest
+        {
+            Version = Field(json, "version"),
+            Build = Field(json, "build"),
+            FileName = Field(json, "file"),
+            Sha256 = Field(json, "sha256"),
+            Url = Field(json, "url")
+        };
+        if (string.IsNullOrEmpty(info.Version) ||
+            !Regex.IsMatch(info.Build ?? "", "^[0-9a-f]{12}$") ||
+            !Regex.IsMatch(info.Sha256 ?? "", "^[0-9a-fA-F]{64}$") ||
+            string.IsNullOrEmpty(info.FileName) ||
+            Path.GetFileName(info.FileName) != info.FileName)
+        {
+            problem = "Описание обновления повреждено.";
+            return null;
+        }
+        return info;
+    }
+
+    public string Update(string baseUrl, bool wait, Action<string> tell)
+    {
+        tell("Проверка новой версии…");
+        string problem;
+        UpdateManifest info = CheckUpdate(baseUrl, out problem);
+        if (problem != null) return problem;
+        if (string.Equals(CurrentBuild(), info.Build, StringComparison.OrdinalIgnoreCase))
+        {
+            tell("Установлена последняя версия (" + info.Version + ").");
+            return null;
+        }
+
+        string tempDir = MakeSystemTemp();
+        bool keepForDetached = false;
+        try
+        {
+            string installer = Path.Combine(tempDir, info.FileName);
+            string clean = (baseUrl ?? DefaultUpdateUrl).Trim().TrimEnd('/', '\\');
+            tell("Загрузка Периметр Облако " + info.Version + "…");
+            if (Directory.Exists(clean))
+            {
+                string src = Path.Combine(clean, info.FileName);
+                if (!File.Exists(src)) return "Файл установщика " + info.FileName + " не найден.";
+                File.Copy(src, installer, true);
+            }
+            else
+            {
+                string dlUrl = !string.IsNullOrEmpty(info.Url) ? info.Url : (clean + "/" + info.FileName);
+                if (!dlUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                    return "Небезопасный адрес пакета обновления.";
+                var dl = Run("curl.exe", "-fL --proto \"=https\" --retry 3 -sS -o " + Quote(installer) + " " + Quote(dlUrl));
+                if (dl.Item1 != 0 || !File.Exists(installer))
+                    return "Не удалось скачать пакет обновления; служба не изменена.";
+            }
+
+            string actual = Sha256Hex(installer);
+            if (!string.Equals(actual, info.Sha256, StringComparison.OrdinalIgnoreCase))
+                return "Контрольная сумма пакета обновления не совпала; служба не изменена.";
+
+            if (wait)
+            {
+                tell("Копия данных и установка версии " + info.Version + "…");
+                var start = new ProcessStartInfo(installer, "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART")
+                {
+                    UseShellExecute = false
+                };
+                using (var proc = Process.Start(start))
+                {
+                    proc.WaitForExit();
+                    if (proc.ExitCode != 0)
+                        return "Обновление не завершено (код " + proc.ExitCode + "). Работает прежняя версия.";
+                }
+                tell("Обновлено до версии " + info.Version + ".");
+                return null;
+            }
+            else
+            {
+                keepForDetached = true;
+                string cmd = "/d /c \"" + Quote(installer) + " /SILENT /NORESTART & rd /s /q " + Quote(tempDir) + "\"";
+                var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), cmd)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                Process.Start(start);
+                return null;
+            }
+        }
+        finally
+        {
+            if (!keepForDetached)
+            {
+                try { Directory.Delete(tempDir, true); } catch (IOException) { }
+            }
+        }
+    }
+
+    static string MakeSystemTemp()
+    {
+        var rights = new DirectorySecurity();
+        rights.SetAccessRuleProtection(true, false);
+        foreach (var who in new[] { WellKnownSidType.BuiltinAdministratorsSid, WellKnownSidType.LocalSystemSid })
+            rights.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(who, null), FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        string dir = Path.Combine(Path.GetTempPath(), "perimetr-upd-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir, rights);
+        return dir;
+    }
+
+    static string Sha256Hex(string path)
+    {
+        using (var sha = SHA256.Create())
+        using (var stream = File.OpenRead(path))
+        {
+            byte[] hash = sha.ComputeHash(stream);
+            var sb = new StringBuilder(64);
+            foreach (byte b in hash) sb.Append(b.ToString("x2"));
+            return sb.ToString();
+        }
+    }
+
+    void GrantServiceModify(string place)
+    {
         // A stick with exFAT has no rights; on NTFS the service needs its own.
         if (new DriveInfo(Path.GetPathRoot(place)).DriveFormat == "NTFS")
         {
@@ -190,21 +545,31 @@ class Installed
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
             folder.SetAccessControl(rights);
         }
-        string json = "{\"place\":" + Json(place) + (code == null ? "" : ",\"code\":" + Json(code.Trim())) + "}";
-        return Ask("handover-request.json", json, "handover-failed.txt", "Общая папка проверяется",
-            "Настройка не изменена. Причина: ", tell);
     }
 
-    public string SharedCode() { return Closed(service, "handover-code.txt"); }
-
-    public string Accept(string digest, Action<string> tell)
+    string AskOnline(string json, string doing, string refused, Action<string> tell)
     {
-        return Ask("handover-request.json", "{\"accept\":" + Json(digest) + "}", "handover-failed.txt",
-            "Данные другой системы загружаются", "Данные не взяты. Причина: ", tell);
+        if (Closed(service, "copy-request.json") != null)
+            return "Другая операция копирования уже выполняется. Подождите.";
+        Write("copy-request.json", json);
+        tell(doing);
+        var clock = Stopwatch.StartNew();
+        while (Closed(service, "copy-request.json") != null)
+        {
+            if (clock.Elapsed.TotalHours > 2) return "Копирование идёт больше двух часов. Посмотрите журнал.";
+            using (var c = new ServiceController(Name))
+            {
+                if (c.Status != ServiceControllerStatus.Running)
+                    return "Служба сервера остановилась во время копирования. Посмотрите журнал.";
+            }
+            Thread.Sleep(1000);
+        }
+        string failure = Closed(service, "copy-failed.txt");
+        return failure == null ? null : refused + failure;
     }
 
     // Leaves a request to the service, which does it at its start. Returns the reason of a failure, or null.
-    string Ask(string file, string json, string failed, string doing, string refused, Action<string> tell)
+    string Ask(string file, string json, Action beforeWrite, string failed, string doing, string refused, Action<string> tell)
     {
         using (var c = new ServiceController(Name))
         {
@@ -214,7 +579,11 @@ class Installed
                 c.Stop();
                 c.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(200));
             }
-            try { Write(file, json); }
+            try
+            {
+                if (beforeWrite != null) beforeWrite();
+                Write(file, json);
+            }
             finally { c.Start(); }
 
             tell(doing);
@@ -237,11 +606,22 @@ class Installed
         }
     }
 
+    void StageFile(string sourceFile, string targetName)
+    {
+        Private(temp =>
+        {
+            File.Copy(sourceFile, Path.Combine(temp, targetName), true);
+            int code = Run("robocopy.exe", Quote(temp) + " " + Quote(service) + " " + Quote(targetName) + " /B /COPY:D /IS /IT /R:2 /W:1").Item1;
+            if (code < 0 || code >= 8) throw new IOException("Не скопирован " + targetName + ": код " + code);
+            return null;
+        });
+    }
+
     static string Json(string text) { return "\"" + text.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\""; }
 
     static string Field(string json, string name)
     {
-        var found = Regex.Match(json ?? "", "\"" + name + "\":\"((?:[^\"\\\\]|\\\\.)*)\"");
+        var found = Regex.Match(json ?? "", "\"" + name + "\":\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
         return found.Success ? Regex.Replace(found.Groups[1].Value, @"\\(.)", "$1") : null;
     }
 
@@ -320,12 +700,13 @@ class Installed
 class Main : Form
 {
     readonly Installed server;
-    readonly Label summary = new Label(), step = new Label();
+    readonly Label summary = new Label(), details = new Label(), step = new Label();
     readonly LinkLabel address = new LinkLabel();
     readonly TextBox code = new TextBox();
     readonly Label codeTitle = new Label();
     readonly ListView copies = new ListView();
-    readonly Button restore = new Button(), refresh = new Button(), log = new Button(), share = new Button(), accept = new Button();
+    readonly Button copyNow = new Button(), outside = new Button(), restore = new Button(), restoreFile = new Button();
+    readonly Button share = new Button(), accept = new Button(), update = new Button(), refresh = new Button(), log = new Button();
     State seen;
     bool busy;
 
@@ -335,13 +716,22 @@ class Main : Form
         Text = "Периметр Облако, сервер";
         Font = SystemFonts.MessageBoxFont;
         AutoScaleMode = AutoScaleMode.Font;
-        ClientSize = new Size(620, 460);
-        MinimumSize = new Size(520, 420);
+        ClientSize = new Size(760, 540);
+        MinimumSize = new Size(620, 480);
         StartPosition = FormStartPosition.CenterScreen;
 
         var table = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 1 };
-        summary.AutoSize = step.AutoSize = address.AutoSize = codeTitle.AutoSize = true;
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        summary.AutoSize = details.AutoSize = step.AutoSize = address.AutoSize = codeTitle.AutoSize = true;
         summary.Font = new Font(Font.FontFamily, Font.Size * 1.4f);
+        details.Margin = new Padding(3, 4, 3, 0);
+        table.SizeChanged += (s, e) =>
+        {
+            int maxWidth = Math.Max(200, table.ClientSize.Width - table.Padding.Horizontal - 8);
+            details.MaximumSize = new Size(maxWidth, 0);
+            codeTitle.MaximumSize = new Size(maxWidth, 0);
+            step.MaximumSize = new Size(maxWidth, 0);
+        };
         address.LinkClicked += (s, e) => Open();
         codeTitle.Text = "Код входа владельца, действует один раз. Никому его не пересылайте.";
         codeTitle.Margin = new Padding(3, 10, 3, 0);
@@ -354,23 +744,35 @@ class Main : Form
         copies.HideSelection = false;
         copies.Dock = DockStyle.Fill;
         copies.Columns.Add("Когда сделана", 220);
-        copies.Columns.Add("Имя", 300);
+        copies.Columns.Add("Имя", 340);
         copies.SelectedIndexChanged += (s, e) => Allow();
-        restore.Text = "Восстановить выбранную копию…";
-        refresh.Text = "Обновить";
-        log.Text = "Журнал";
+        copyNow.Text = "Сделать копию";
+        outside.Text = "Копии вне сервера…";
+        restore.Text = "Восстановить выбранную…";
+        restoreFile.Text = "Восстановить из файла…";
         share.Text = "Общие данные систем…";
         accept.Text = "Взять данные другой системы…";
+        update.Text = "Обновить сервер…";
+        refresh.Text = "Обновить";
+        log.Text = "Журнал";
         accept.Visible = false;
-        foreach (var b in new[] { restore, refresh, log, share, accept }) { b.AutoSize = true; b.Padding = new Padding(6, 2, 6, 2); }
+        foreach (var b in new[] { copyNow, outside, restore, restoreFile, share, accept, update, refresh, log })
+        {
+            b.AutoSize = true;
+            b.Padding = new Padding(6, 2, 6, 2);
+        }
+        copyNow.Click += (s, e) => CopyNow();
+        outside.Click += (s, e) => ConfigureOutside();
         restore.Click += (s, e) => Restore();
-        refresh.Click += (s, e) => Reload();
-        log.Click += (s, e) => ShowLog();
+        restoreFile.Click += (s, e) => RestoreFromFile();
         share.Click += (s, e) => Share();
         accept.Click += (s, e) => Accept();
+        update.Click += (s, e) => UpdateServer();
+        refresh.Click += (s, e) => Reload();
+        log.Click += (s, e) => ShowLog();
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
-        buttons.Controls.AddRange(new Control[] { restore, share, accept, refresh, log });
-        foreach (var row in new Control[] { summary, address, codeTitle, code, title, copies, step, buttons })
+        buttons.Controls.AddRange(new Control[] { copyNow, outside, restore, restoreFile, share, accept, update, refresh, log });
+        foreach (var row in new Control[] { summary, address, details, codeTitle, code, title, copies, step, buttons })
         {
             table.RowStyles.Add(row == copies ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
             table.Controls.Add(row);
@@ -388,8 +790,10 @@ class Main : Form
 
     void Allow()
     {
+        bool settled = seen != null && seen.Answers && seen.Code == null;
+        copyNow.Enabled = outside.Enabled = !busy && settled;
         restore.Enabled = !busy && copies.SelectedItems.Count == 1;
-        refresh.Enabled = log.Enabled = share.Enabled = accept.Enabled = !busy;
+        restoreFile.Enabled = refresh.Enabled = log.Enabled = share.Enabled = accept.Enabled = update.Enabled = !busy;
     }
 
     async void Reload() { await Work("Проверка сервера", Load); }
@@ -401,11 +805,60 @@ class Main : Form
         summary.Text = state.Summary() + (state.Waiting == null ? "" : ". Другая система не завершила работу");
         accept.Visible = state.Waiting != null;
         address.Text = state.Address ?? "";
+        var info = new StringBuilder();
+        info.Append("Редактор документов: ").Append(state.Documents ?? "остановлен");
+        if (state.Version != null) info.Append("   •   Сборка: ").Append(state.Version);
+        info.AppendLine();
+        info.Append("Копии вне сервера: ").Append(state.OutsideSummary());
+        if (state.Place != null) info.AppendLine().Append("Общая папка систем: ").Append(state.Place);
+        details.Text = info.ToString();
         codeTitle.Visible = code.Visible = state.Code != null;
         code.Text = state.Code ?? "";
         copies.Items.Clear();
         foreach (string copy in state.Copies)
             copies.Items.Add(new ListViewItem(new[] { Time(copy), copy }));
+    }
+
+    async void CopyNow()
+    {
+        await Work("Создание резервной копии", async () =>
+        {
+            string problem = await Task.Run(() => server.Copy(t => BeginInvoke((Action)(() => step.Text = t))));
+            await Load();
+            MessageBox.Show(this, problem ?? "Резервная копия создана.", Text,
+                MessageBoxButtons.OK, problem == null ? MessageBoxIcon.Information : MessageBoxIcon.Error);
+        });
+    }
+
+    async void ConfigureOutside()
+    {
+        string folder;
+        using (var dialog = new FolderBrowserDialog
+        {
+            Description = "Выберите папку на другом диске или внешнем накопителе для зашифрованных ночных копий (cloud-*.tar.gpg):",
+            SelectedPath = seen != null && seen.OutsideTarget != null ? seen.OutsideTarget : ""
+        })
+        {
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            folder = dialog.SelectedPath;
+        }
+        await Work("Настройка внешних копий", async () =>
+        {
+            string problem = await Task.Run(() => server.Outside(folder, t => BeginInvoke((Action)(() => step.Text = t))));
+            string key = problem == null ? await Task.Run(() => server.OutsideKey()) : null;
+            await Load();
+            if (problem == null && key != null)
+            {
+                ShowText("Пароль внешних копий",
+                    "Каждая ночная копия теперь также шифруется и сохраняется в " + folder + ".\r\n" +
+                    "Сразу сохраните этот пароль отдельно от сервера (например, в менеджере паролей): без него зашифрованные копии не открыть:\r\n\r\n" + key);
+            }
+            else
+            {
+                MessageBox.Show(this, problem ?? "Внешние копии настроены.", Text,
+                    MessageBoxButtons.OK, problem == null ? MessageBoxIcon.Information : MessageBoxIcon.Error);
+            }
+        });
     }
 
     async void Restore()
@@ -418,6 +871,27 @@ class Main : Form
         await Work("Восстановление", async () =>
         {
             string problem = await Task.Run(() => server.Restore(copy, t => BeginInvoke((Action)(() => step.Text = t))));
+            await Load();
+            MessageBox.Show(this, problem ?? "Данные восстановлены. Откройте адрес сервера и введите код входа из этого окна.", Text,
+                MessageBoxButtons.OK, problem == null ? MessageBoxIcon.Information : MessageBoxIcon.Error);
+        });
+    }
+
+    async void RestoreFromFile()
+    {
+        string archive, key;
+        using (var dialog = new OutsideRestoreWindow(Font))
+        {
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            archive = dialog.ArchivePath;
+            key = dialog.Password;
+        }
+        string question = "Восстановить данные из файла " + Path.GetFileName(archive) + "?\n\n" +
+            "Нынешние данные останутся на диске отдельной папкой. После восстановления старые пароли не действуют: владелец входит по новому коду и заново включает сотрудников.";
+        if (MessageBox.Show(this, question, Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+        await Work("Восстановление из файла", async () =>
+        {
+            string problem = await Task.Run(() => server.RestoreArchive(archive, key, t => BeginInvoke((Action)(() => step.Text = t))));
             await Load();
             MessageBox.Show(this, problem ?? "Данные восстановлены. Откройте адрес сервера и введите код входа из этого окна.", Text,
                 MessageBoxButtons.OK, problem == null ? MessageBoxIcon.Information : MessageBoxIcon.Error);
@@ -458,9 +932,40 @@ class Main : Form
         });
     }
 
+    async void UpdateServer()
+    {
+        bool closingForInstaller = false;
+        await Work("Проверка обновлений", async () =>
+        {
+            string checkErr = null;
+            UpdateManifest info = await Task.Run(() => server.CheckUpdate(Installed.DefaultUpdateUrl, out checkErr));
+            if (checkErr != null)
+            {
+                MessageBox.Show(this, checkErr, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            if (string.Equals(server.CurrentBuild(), info.Build, StringComparison.OrdinalIgnoreCase))
+            {
+                MessageBox.Show(this, "Установлена последняя версия (" + info.Version + ").", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string question = "Доступна новая версия Периметр Облако " + info.Version + ".\n\n" +
+                "Установщик скачает и проверит пакет, сделает резервную копию и обновит сервер (при неудаче вернётся прежняя версия). Продолжить?";
+            if (MessageBox.Show(this, question, Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            string problem = await Task.Run(() => server.Update(Installed.DefaultUpdateUrl, false, t => BeginInvoke((Action)(() => step.Text = t))));
+            if (problem != null)
+            {
+                MessageBox.Show(this, problem, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            closingForInstaller = true;
+        });
+        if (closingForInstaller) Close();
+    }
+
     void ShowText(string title, string text)
     {
-        using (var window = new Form { Text = title, Font = Font, ClientSize = new Size(560, 160), StartPosition = FormStartPosition.CenterParent, ShowInTaskbar = false })
+        using (var window = new Form { Text = title, Font = Font, ClientSize = new Size(580, 180), StartPosition = FormStartPosition.CenterParent, ShowInTaskbar = false })
         {
             window.Controls.Add(new TextBox { Multiline = true, ReadOnly = true, Dock = DockStyle.Fill, Text = text });
             window.ShowDialog(this);
@@ -508,6 +1013,58 @@ class Main : Form
     {
         return DateTime.ParseExact(copy.Substring(0, 16), "yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture,
             DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal).ToLocalTime().ToString("dd.MM.yyyy HH:mm");
+    }
+}
+
+class OutsideRestoreWindow : Form
+{
+    readonly TextBox file = new TextBox(), password = new TextBox();
+
+    public string ArchivePath { get { return file.Text.Trim(); } }
+    public string Password { get { return password.Text.Trim(); } }
+
+    public OutsideRestoreWindow(Font font)
+    {
+        Text = "Восстановление из внешней копии";
+        Font = font;
+        AutoScaleMode = AutoScaleMode.Font;
+        ClientSize = new Size(560, 250);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = MinimizeBox = ShowInTaskbar = false;
+        StartPosition = FormStartPosition.CenterParent;
+
+        var table = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 2 };
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var about = new Label { AutoSize = true, MaximumSize = new Size(520, 0), Text = "Выберите зашифрованный файл внешней копии (cloud-*.tar.gpg) и введите сохранённый пароль шифрования (copies.key):" };
+        var browse = new Button { Text = "Выбрать…", AutoSize = true };
+        var keyLabel = new Label { AutoSize = true, Text = "Пароль шифрования внешних копий:", Margin = new Padding(3, 10, 3, 2) };
+        file.Dock = password.Dock = DockStyle.Fill;
+        password.UseSystemPasswordChar = true;
+        browse.Click += (s, e) =>
+        {
+            using (var dialog = new OpenFileDialog { Filter = "Зашифрованные копии (*.tar.gpg;*.gpg)|*.tar.gpg;*.gpg|Все файлы (*.*)|*.*" })
+                if (dialog.ShowDialog(this) == DialogResult.OK) file.Text = dialog.FileName;
+        };
+        var ok = new Button { Text = "Восстановить", AutoSize = true };
+        var cancel = new Button { Text = "Отмена", AutoSize = true, DialogResult = DialogResult.Cancel };
+        ok.Click += (s, e) =>
+        {
+            if (ArchivePath == "" || Password == "") MessageBox.Show(this, "Выберите файл копии и введите пароль шифрования.", Text);
+            else DialogResult = DialogResult.OK;
+        };
+        var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 10, 0, 0) };
+        buttons.Controls.AddRange(new Control[] { ok, cancel });
+        table.Controls.Add(about, 0, 0);
+        table.Controls.Add(file, 0, 1);
+        table.Controls.Add(browse, 1, 1);
+        table.Controls.Add(keyLabel, 0, 2);
+        table.Controls.Add(password, 0, 3);
+        table.Controls.Add(buttons, 0, 4);
+        foreach (Control wide in new Control[] { about, keyLabel, password, buttons }) table.SetColumnSpan(wide, 2);
+        Controls.Add(table);
+        AcceptButton = ok;
+        CancelButton = cancel;
     }
 }
 

@@ -18,11 +18,22 @@ defmodule PerimetrCloud.NightlyTest do
     end
   end
 
+  defmodule OutsideStub do
+    def configure(cfg, target) do
+      send(:nightly_test, {:outside, cfg, target, self()})
+
+      receive do
+        :ok -> :ok
+        {:fail, reason} -> raise Refused, reason
+      end
+    end
+  end
+
   setup do
     Process.flag(:trap_exit, true)
     Process.register(self(), :nightly_test)
     old = Application.get_env(:perimetr_base, :cloud)
-    Application.put_env(:perimetr_base, :cloud, backup: Copies)
+    Application.put_env(:perimetr_base, :cloud, backup: Copies, outside: OutsideStub)
     home = System.tmp_dir!() |> Path.join("n" <> Files.random(4)) |> Path.expand()
     Files.mkdir!(home)
     File.mkdir_p!(Path.join(home, "state/data"))
@@ -92,8 +103,54 @@ defmodule PerimetrCloud.NightlyTest do
     assert_received {:DOWN, ^ref, _, _, _}
   end
 
+  @tag :unix
   test "a server with its own timer keeps it", c do
-    File.write!(Path.join(c.home, "config.json"), "{}")
+    File.write!(Path.join(c.home, "config.json"), ~s({"name":"perimetr-cloud"}))
     assert start(c) == :ignore
+  end
+
+  test "online service requests run copy and outside without stopping the service", c do
+    service = Path.join(c.home, "service")
+    File.mkdir_p!(service)
+    File.write!(Path.join(c.home, "config.json"), ~s({"outside":"D:/Backups"}))
+
+    {:ok, pid} =
+      Nightly.start_link(
+        home: c.home,
+        copy_first: 60_000,
+        copy_check: 60_000,
+        copy_retry: 60_000,
+        request_check: 20
+      )
+
+    req = Path.join(service, "copy-request.json")
+    failed = Path.join(service, "copy-failed.txt")
+    File.write!(failed, "stale failure")
+    File.write!(req, ~s({"action":"copy"}))
+
+    assert_receive {:copy, cfg, task}, 5000
+    assert cfg["outside"] == "D:/Backups"
+    assert cfg["keep"] == 14
+    send(task, {:done, tag(DateTime.utc_now())})
+
+    eventually(fn -> not File.exists?(req) end)
+    refute File.exists?(failed)
+
+    File.write!(req, ~s({"action":"outside","target":"E:/Vault"}))
+    assert_receive {:outside, _, "E:/Vault", out_task}, 5000
+    send(out_task, {:fail, "this folder is on the same disk"})
+
+    eventually(fn -> not File.exists?(req) end)
+    assert File.read!(failed) == "this folder is on the same disk"
+    assert Process.alive?(pid)
+    GenServer.stop(pid)
+  end
+
+  defp eventually(fun, attempts \\ 100) do
+    cond do
+      fun.() -> :ok
+      attempts == 0 -> flunk("condition did not become true in time")
+      true -> Process.sleep(20) && eventually(fun, attempts - 1)
+    end
   end
 end

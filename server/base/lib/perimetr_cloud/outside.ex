@@ -2,12 +2,13 @@ defmodule PerimetrCloud.Outside do
   @moduledoc """
   Encrypted copies outside this server: on another disk or on another computer over SSH.
 
-  Only common programs are used (tar, gpg, ssh, sha256sum), so that such a copy
-  can be opened without Perimetr.
+  Archives are standard OpenPGP AES-256 `tar.gpg` files, so a copy can be opened
+  anywhere with `gpg -d | tar -x` without Perimetr. On Windows they are created
+  directly without needing an external `gpg` installation.
   """
   import Kernel, except: [send: 2]
   import PerimetrCloud.Refused, only: [need!: 2]
-  alias PerimetrCloud.{Backup, Files, Refused}
+  alias PerimetrCloud.{Backup, Files, PGP, Refused}
 
   @path "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
   @ssh ~w(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -o ServerAliveInterval=30)
@@ -40,14 +41,14 @@ defmodule PerimetrCloud.Outside do
     need!(not File.exists?(Path.join(state, "data/setup.code")), "finish the first setup first")
     cfg = Map.put(cfg, "outside", target)
     # A wrong place must not cost a local copy.
-    check!(cfg, options)
+    if builtin?(options), do: check_builtin!(cfg, options), else: check!(cfg, options)
     {:ok, done} = Keyword.get(options, :create, &Backup.create/2).(state, cfg["copies"])
     IO.puts("Copy ready: " <> done)
     Backup.prune(cfg["copies"], cfg["keep"])
     send(cfg, Path.basename(done), options)
 
     config = Path.join(cfg["home"], "config.json")
-    kept = config |> Files.read!(8192) |> Jason.decode!()
+    kept = if File.exists?(config), do: config |> Files.read!(8192) |> Jason.decode!(), else: %{}
     Files.atomic!(config, Jason.encode!(Map.put(kept, "outside", target), pretty: true))
     IO.puts("Every nightly copy now also goes to " <> target)
 
@@ -64,6 +65,13 @@ defmodule PerimetrCloud.Outside do
   def send(cfg, tag, options \\ []) do
     cfg = plain(cfg)
     need!(Backup.tag?(tag), "invalid copy name")
+    if builtin?(options), do: send_builtin(cfg, tag, options), else: send_unix(cfg, tag, options)
+  end
+
+  defp builtin?(options),
+    do: options[:engine] == :builtin or (options[:engine] == nil and Files.windows?())
+
+  defp send_unix(cfg, tag, options) do
     %{run: run, folder: folder, path: path, where: where, there: there} = check!(cfg, options)
 
     series = "cloud-#{cluster(cfg)}-"
@@ -83,9 +91,87 @@ defmodule PerimetrCloud.Outside do
 
     there.("mv #{part} #{name} && (sync -d . 2>/dev/null || sync)")
     prune(there, series, cfg["keep"])
+    record_outside!(cfg, name)
+  end
+
+  defp send_builtin(cfg, tag, options) do
+    %{folder: folder, where: where} = check_builtin!(cfg, options)
+    series = "cloud-#{cluster(cfg)}-"
+    name = "#{series}#{tag}.tar.gpg"
+    part = Path.join(folder, ".part-" <> name)
+    final = Path.join(folder, name)
+
+    for old <- File.ls!(folder),
+        String.starts_with?(old, ".part-" <> series),
+        do: File.rm(Path.join(folder, old))
+
+    secret = cfg |> key!() |> Files.read!(4096)
+    {:ok, sent_digest} = PGP.pack_and_encrypt!(cfg["copies"], tag, part, secret)
+    if not Files.windows?(), do: File.chmod!(part, 0o600)
+
+    stored_digest = Files.sha256_file!(part)
+
+    if stored_digest != sent_digest do
+      File.rm(part)
+      raise Refused, where <> "damaged on the way"
+    end
+
+    File.rename!(part, final)
+    Files.sync_dir!(folder)
+    prune_builtin(folder, series, cfg["keep"])
+    record_outside!(cfg, name)
+  end
+
+  defp record_outside!(cfg, name) do
     record = Jason.encode!(%{target: cfg["outside"], name: name})
     Files.atomic!(Path.join(cfg["home"], "outside.json"), record)
     IO.puts("Outside copy ready: " <> name)
+  end
+
+  defp check_builtin!(cfg, options) do
+    target = cfg["outside"]
+    where = "outside copy to #{target}: "
+
+    need!(
+      is_binary(target) and Path.type(target) == :absolute,
+      "give the full path of the outside folder"
+    )
+
+    folder = Path.expand(target)
+    need!(File.dir?(folder), where <> "folder does not exist")
+
+    probe = Path.join(folder, ".probe-" <> Files.random(6))
+
+    case File.write(probe, "") do
+      :ok ->
+        File.rm(probe)
+
+      {:error, reason} ->
+        raise Refused, where <> "cannot write to folder (#{:file.format_error(reason)})"
+    end
+
+    default_same = if Files.windows?(), do: &windows_same_disk?/2, else: &same_disk?/2
+    same? = Keyword.get(options, :same_disk, default_same)
+
+    need!(
+      not same?.(folder, cfg["copies"]),
+      "this folder is on the same disk as the server data; connect another disk"
+    )
+
+    %{folder: folder, where: where}
+  end
+
+  defp prune_builtin(folder, series, keep) when is_integer(keep) and keep > 0 do
+    own = ~r/\A#{Regex.escape(series)}(.+)\.tar\.gpg\z/
+
+    done =
+      for line <- Enum.sort(File.ls!(folder)),
+          [_, tag] <- [Regex.run(own, line)],
+          Backup.tag?(tag),
+          do: line
+
+    for old <- Enum.drop(done, -keep), do: File.rm(Path.join(folder, old))
+    :ok
   end
 
   # The place answers, can be written to and is not on the disk of the data.
@@ -160,6 +246,20 @@ defmodule PerimetrCloud.Outside do
       nil ->
         raise Refused,
               "use /folder or user@host:/folder with plain Latin letters, digits and . _ + -"
+    end
+  end
+
+  @doc "Whether two Windows paths reside on the same volume root."
+  def windows_same_disk?(a, b) do
+    volume_root(a) == volume_root(b)
+  end
+
+  defp volume_root(path) do
+    norm = path |> to_string() |> String.replace("\\", "/") |> String.downcase()
+
+    case Regex.run(~r/\A([a-z]:|\/\/[^\/]+\/[^\/]+)/, norm) do
+      [_, root] -> root
+      _ -> Path.split(Path.expand(path)) |> List.first() |> to_string() |> String.downcase()
     end
   end
 

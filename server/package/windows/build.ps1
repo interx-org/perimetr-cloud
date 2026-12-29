@@ -5,7 +5,8 @@ param(
   [Parameter(Mandatory = $true)][string]$Output,
   [string]$Cache = "$env:LOCALAPPDATA\PerimetrBuild",
   # Another name of the service and its folders, for a trial beside a real server.
-  [ValidatePattern('^[A-Za-z]{1,20}$')][string]$Name = 'Perimetr'
+  [ValidatePattern('^[A-Za-z]{1,20}$')][string]$Name = 'Perimetr',
+  [string]$Url = ''
 )
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
 $server = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -119,5 +120,11 @@ $env:PATH = "$($iscc.DirectoryName);$env:PATH"
 Invoke-Logged 'installer' "ISCC.exe /Q /DService=$Name /DVersion=$version $($fields -join ' ') `"/DStage=$stage`" `"/DOutput=$Output`" `"$PSScriptRoot\server.iss`""
 $file = "$Output\$Name-Server-Setup-$version.exe"
 if (-not (Test-Path -LiteralPath $file)) { Stop-Build 'no installer' }
+$sha = (Get-FileHash -LiteralPath $file).Hash.ToLower()
+$buildId = [regex]::Match((Get-Content -Raw "$work\pack.log"), '(?m)^FIELD Build=([0-9a-f]{12})\s*$').Groups[1].Value
+$baseUrl = if ($Url) { $Url.TrimEnd('/') } else { "https://github.com/interx-org/perimetr-cloud/releases/download/v$version" }
+$fileName = [IO.Path]::GetFileName($file)
+$manifest = "{`"version`":`"$version`",`"build`":`"$buildId`",`"file`":`"$fileName`",`"sha256`":`"$sha`",`"url`":`"$baseUrl/$fileName`"}"
+[IO.File]::WriteAllText("$Output\latest-windows.json", $manifest + "`n", (New-Object Text.UTF8Encoding $false))
 Write-Host "Ready: $file, $([math]::Round((Get-Item $file).Length / 1MB)) MB"
-Write-Host "SHA-256: $((Get-FileHash -LiteralPath $file).Hash.ToLower())"
+Write-Host "SHA-256: $sha"

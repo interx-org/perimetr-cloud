@@ -4,7 +4,9 @@ defmodule PerimetrCloud.Nightly do
 
   A copy is due when none was finished since the last 02:00 UTC, so a computer
   that was off at night catches up. Failures are logged and tried again; they
-  never end the service. Where `config.json` exists a systemd timer does this.
+  never end the service. Where `config.json` names a systemd unit, its timer
+  does this; on Windows the owner window also leaves online `copy-request.json`
+  jobs here so manual and nightly copies run one at a time without stopping the site.
   """
   use GenServer, shutdown: 15_000
   alias PerimetrCloud.{Backup, Files, Install, Refused}
@@ -13,8 +15,11 @@ defmodule PerimetrCloud.Nightly do
   @first 5 * 60 * 1000
   @check 10 * 60 * 1000
   @retry 60 * 60 * 1000
+  @request_check 1000
   @keep 14
   @hour ~T[02:00:00]
+  @request "service/copy-request.json"
+  @failed "service/copy-failed.txt"
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -48,31 +53,61 @@ defmodule PerimetrCloud.Nightly do
     else
       Process.flag(:trap_exit, true)
       Process.send_after(self(), :check, opts[:copy_first] || @first)
+      req_ms = opts[:request_check] || @request_check
+      Process.send_after(self(), :poll_request, req_ms)
 
       {:ok,
        %{
          home: home,
          check: opts[:copy_check] || @check,
          retry: opts[:copy_retry] || @retry,
-         task: nil
+         request_check: req_ms,
+         task: nil,
+         kind: nil
        }}
     end
   end
 
   @impl true
+  def handle_info(:poll_request, %{task: nil} = data) do
+    req_path = Path.join(data.home, @request)
+
+    if File.exists?(req_path) do
+      {:ok, task} = Task.start_link(fn -> handle_request(data.home, req_path) end)
+      {:noreply, %{data | task: task, kind: :request}}
+    else
+      Process.send_after(self(), :poll_request, data.request_check)
+      {:noreply, data}
+    end
+  end
+
+  def handle_info(:poll_request, data) do
+    Process.send_after(self(), :poll_request, data.request_check)
+    {:noreply, data}
+  end
+
   def handle_info(:check, %{task: nil} = data) do
     if settled?(data.home) and not external_timer?(data.home) and
          due?(names(copies_of(data.home)), DateTime.utc_now()) do
       {:ok, task} = Task.start_link(fn -> copy(data) end)
-      {:noreply, %{data | task: task}}
+      {:noreply, %{data | task: task, kind: :nightly}}
     else
       {:noreply, later(data, data.check)}
     end
   end
 
+  def handle_info(:check, data), do: {:noreply, later(data, data.check)}
+
+  def handle_info({:EXIT, task, reason}, %{task: task, kind: :request} = data)
+      when is_pid(task) do
+    _ = reason
+    Process.send_after(self(), :poll_request, data.request_check)
+    {:noreply, %{data | task: nil, kind: nil}}
+  end
+
   def handle_info({:EXIT, task, reason}, %{task: task} = data) when is_pid(task) do
     wait = if reason == :normal, do: data.check, else: data.retry
-    {:noreply, later(%{data | task: nil}, wait)}
+    {:noreply, later(%{data | task: nil, kind: nil}, wait)}
   end
 
   def handle_info(_, data), do: {:noreply, data}
@@ -107,8 +142,44 @@ defmodule PerimetrCloud.Nightly do
     :exit, _ -> failed("the database did not answer")
   end
 
-  defp external_timer?(home),
-    do: Install.timer?() and File.exists?(Path.join(home, "config.json"))
+  defp handle_request(home, req_path) do
+    failed_path = Path.join(home, @failed)
+    File.rm(failed_path)
+
+    try do
+      cfg = settings!(home)
+      ensure_folder!(cfg["copies"])
+
+      case req_path |> Files.read!(4096) |> Jason.decode!() do
+        %{"action" => "copy"} ->
+          :ok = PerimetrCloud.System.part(:backup).scheduled(cfg)
+
+        %{"action" => "outside", "target" => target} when is_binary(target) ->
+          _ = PerimetrCloud.System.part(:outside).configure(cfg, target)
+          :ok
+
+        _ ->
+          raise Refused, "the request is damaged"
+      end
+    rescue
+      error in Refused -> File.write(failed_path, error.message)
+      error -> File.write(failed_path, "failed: #{inspect(error.__struct__)}")
+    catch
+      :exit, _ -> File.write(failed_path, "the database did not answer")
+    after
+      File.rm(req_path)
+    end
+  end
+
+  defp external_timer?(home) do
+    not Files.windows?() and Install.timer?() and
+      with {:ok, raw} <- File.read(Path.join(home, "config.json")),
+           {:ok, %{"name" => name}} when is_binary(name) <- Jason.decode(raw) do
+        true
+      else
+        _ -> false
+      end
+  end
 
   defp copies_of(home) do
     with {:ok, raw} <- File.read(Path.join(home, "config.json")),
@@ -120,9 +191,11 @@ defmodule PerimetrCloud.Nightly do
   end
 
   defp settings!(home) do
+    base = %{"home" => home, "copies" => folder(home), "keep" => @keep}
+
     if File.exists?(Path.join(home, "config.json")),
-      do: Install.load!(home),
-      else: %{"home" => home, "copies" => folder(home), "keep" => @keep}
+      do: Map.merge(base, Install.load!(home)),
+      else: base
   end
 
   defp failed(why) do

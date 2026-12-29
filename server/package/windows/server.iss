@@ -186,6 +186,21 @@ begin
   Entry := CreateOutputMsgMemoPage(wpInstalling, 'Первый вход', 'Сохраните эти данные', 'Код действует один раз. Никому его не пересылайте.', '');
 end;
 
+{ Если обновление запущено из perimetr-control.exe update, переименование освобождает имя файла без перезагрузки. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Exe, Old: String;
+begin
+  Result := '';
+  Exe := ExpandConstant('{app}\control\perimetr-control.exe');
+  Old := ExpandConstant('{app}\control\perimetr-control.old');
+  if FileExists(Exe) then
+  begin
+    DeleteFile(Old);
+    RenameFile(Exe, Old);
+  end;
+end;
+
 { По этой записи узнаются данные; она остаётся после удаления. }
 procedure Remember;
 begin

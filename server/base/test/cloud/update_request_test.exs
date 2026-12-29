@@ -144,6 +144,39 @@ defmodule PerimetrCloud.UpdateRequestTest do
     refute File.exists?(Path.join(c.home, ".restore-0123"))
   end
 
+  test "an encrypted outside archive restores the data and wipes the archive and key", c do
+    copy = updated(c)
+    archive = service(c, "outside-restore.tar.gpg")
+    pass = "secret-outside-passphrase"
+
+    {:ok, _} =
+      PerimetrCloud.PGP.pack_and_encrypt!(Path.join(c.home, "copies"), copy, archive, pass)
+
+    # Wrong password first: nothing changes, archive and request with key are wiped.
+    restore(c, %{archive: "outside-restore.tar.gpg", key: "wrong-passphrase"})
+    run!(c, @new)
+    assert organization(c) == "Позже"
+    assert File.read!(service(c, "restore-failed.txt")) =~ "password"
+    refute File.exists?(archive)
+    refute File.exists?(service(c, "restore.json"))
+    assert aside(c) == []
+
+    # Correct password: data is restored, new setup.code is issued, archive and key are wiped.
+    {:ok, _} =
+      PerimetrCloud.PGP.pack_and_encrypt!(Path.join(c.home, "copies"), copy, archive, pass)
+
+    restore(c, %{archive: "outside-restore.tar.gpg", key: pass})
+    run!(c, @new)
+    assert organization(c) == "Проба"
+    assert revision(c) == @new
+    assert File.exists?(code(c))
+    assert sql(c, &"SELECT phase FROM #{&1}.settings") == [["recover"]]
+    assert [_] = aside(c)
+
+    for name <- ~w(outside-restore.tar.gpg restore.json restore-failed.txt),
+        do: refute(File.exists?(service(c, name)))
+  end
+
   # The update leaves a copy of the old build; then the work goes on.
   defp updated(c) do
     sign_in(c)
