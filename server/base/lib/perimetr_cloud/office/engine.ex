@@ -23,6 +23,8 @@ defmodule PerimetrCloud.Office.Engine do
   @retry [2, 10, 30, 60, 300]
   # For the last exports of a stop.
   @grace 8_000
+  @mac_memory 4096 * 1_048_576
+  @mac_memory_check 5_000
 
   @start Path.join(__DIR__, "start.sh")
   @external_resource @start
@@ -327,7 +329,7 @@ defmodule PerimetrCloud.Office.Engine do
 
     send(owner, {:up, self(), Map.merge(place, more), unlimited(home, programs)})
     if windows?() and opts[:package], do: tidy(home, Path.dirname(opts[:package]))
-    ended(port)
+    ended(port, opts)
   end
 
   # On Linux the update does this. Old files are no reason to stop a working editor.
@@ -502,10 +504,45 @@ defmodule PerimetrCloud.Office.Engine do
     do: said |> String.replace([key, links], "[key]") |> inspect(limit: :infinity)
 
   # What it says later could name documents, so nobody keeps it.
-  defp ended(port) do
+  defp ended(port, opts) do
+    if Files.mac?() do
+      limit = opts[:mac_memory_limit] || @mac_memory
+      interval = opts[:mac_memory_check] || @mac_memory_check
+      ended_mac(port, app(opts.home), limit, interval, now() + interval)
+    else
+      ended_loop(port)
+    end
+  end
+
+  defp ended_loop(port) do
     receive do
       {^port, {:exit_status, _}} -> :ok
-      {^port, {:data, _}} -> ended(port)
+      {^port, {:data, _}} -> ended_loop(port)
+    end
+  end
+
+  defp ended_mac(port, app, limit, interval, due) do
+    wait = max(due - now(), 0)
+
+    receive do
+      {^port, {:exit_status, _}} ->
+        :ok
+
+      {^port, {:data, _}} ->
+        ended_mac(port, app, limit, interval, due)
+    after
+      wait ->
+        used = app |> SandboxMac.running() |> PerimetrCloud.Mac.rss()
+
+        if used > limit do
+          Logger.warning(
+            "Office: editor exceeded memory limit (#{div(used, 1_048_576)} MB > #{div(limit, 1_048_576)} MB), restarting"
+          )
+
+          _ = SandboxMac.stop(app)
+        end
+
+        ended_mac(port, app, limit, interval, now() + interval)
     end
   end
 

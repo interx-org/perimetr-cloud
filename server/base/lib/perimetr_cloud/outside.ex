@@ -9,18 +9,21 @@ defmodule PerimetrCloud.Outside do
   import PerimetrCloud.Refused, only: [need!: 2]
   alias PerimetrCloud.{Backup, Files, Refused}
 
-  @path "/usr/local/bin:/usr/bin:/bin"
+  @path "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
   @ssh ~w(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -o ServerAliveInterval=30)
   @packages %{"gpg" => "gnupg", "ssh" => "openssh-client"}
+  @packages_mac %{"gpg" => "gnupg", "ssh" => "openssh"}
   @day 86_400_000
+  @digest "(if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi)"
 
   # Arguments: folder for the digests, copies, copy, key file, then the receiving command.
   # The digest is taken here, from the very bytes that leave this server.
   @pipeline """
   work=$1 copies=$2 tag=$3 key=$4; shift 4
+  sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }
   mkfifo "$work/pipe" || exit 1
-  sha256sum <"$work/pipe" >"$work/here" &
-  tar -C "$copies" -c "$tag" |
+  sha <"$work/pipe" >"$work/here" &
+  COPYFILE_DISABLE=1 tar -C "$copies" -c "$tag" |
     gpg --batch --pinentry-mode loopback --passphrase-file "$key" \
       --symmetric --cipher-algo AES256 -o - |
     tee "$work/pipe" |
@@ -68,7 +71,9 @@ defmodule PerimetrCloud.Outside do
     part = ".part-" <> name
     there.("rm -f .part-#{series}*")
 
-    store = "umask 077 && cat > #{part} && sync -d #{part} && sha256sum < #{part}"
+    store =
+      "umask 077 && cat > #{part} && (sync -d #{part} 2>/dev/null || sync) && #{@digest} < #{part}"
+
     {program, args} = command(run, "cd #{folder} && " <> store)
 
     if not same_digest?(cfg, tag, [program | args], path, where) do
@@ -76,7 +81,7 @@ defmodule PerimetrCloud.Outside do
       raise Refused, where <> "damaged on the way"
     end
 
-    there.("mv #{part} #{name} && sync -d .")
+    there.("mv #{part} #{name} && (sync -d . 2>/dev/null || sync)")
     prune(there, series, cfg["keep"])
     record = Jason.encode!(%{target: cfg["outside"], name: name})
     Files.atomic!(Path.join(cfg["home"], "outside.json"), record)
@@ -175,9 +180,14 @@ defmodule PerimetrCloud.Outside do
   end
 
   defp tool!(tool, path) do
+    install =
+      if Files.mac?(),
+        do: "brew install #{@packages_mac[tool] || tool}",
+        else: "sudo apt install #{@packages[tool] || tool}"
+
     need!(
       :os.find_executable(to_charlist(tool), to_charlist(path)),
-      "#{tool} is missing: sudo apt install #{@packages[tool] || tool}"
+      "#{tool} is missing: #{install}"
     )
   end
 

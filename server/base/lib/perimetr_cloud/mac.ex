@@ -53,6 +53,23 @@ defmodule PerimetrCloud.Mac do
     for file <- files, number(file) in places, uniq: true, do: file["p"]
   end
 
+  @doc "Total resident memory in bytes of the given process numbers."
+  def rss([]), do: 0
+
+  def rss(pids) do
+    case System.run("/bin/ps", ["-o", "rss=", "-p", Enum.join(pids, ",")]) do
+      {output, status} when status in [0, 1] ->
+        output
+        |> String.split()
+        |> Enum.map(&String.to_integer/1)
+        |> Enum.sum()
+        |> Kernel.*(1024)
+
+      _ ->
+        0
+    end
+  end
+
   @doc "Free bytes for this user on the disk of a folder."
   def free!(folder) do
     output = System.run!("/bin/df", ["-Pk", folder], merge: false, timeout: 5_000)

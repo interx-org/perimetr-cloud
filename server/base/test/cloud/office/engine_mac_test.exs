@@ -21,6 +21,10 @@ defmodule PerimetrCloud.Office.EngineMacTest do
       return response.end("x;const ver = '/10.0.0-ffffffffffffffffffffffffffffffff';y");
     if (at === '/config') return response.end(config);
     if (at === '/mode') return response.end(process.env.NODE_ENV);
+    if (at === '/leak') {
+      global.leak = Buffer.alloc(96 * 1024 * 1024, 7);
+      return response.end('leaked');
+    }
     if (at === '/die') process.exit(3);
     if (at === '/store') return response.end(write(JSON.parse(config).storage.fs.folderPath + '/stored'));
     if (at === '/temp') return response.end(write(require('os').tmpdir() + '/temporary'));
@@ -218,5 +222,33 @@ defmodule PerimetrCloud.Office.EngineMacTest do
     assert_receive {^port, {:exit_status, _}}, 5000
     assert SandboxMac.running(old) == []
     refute File.exists?(work)
+  end
+
+  test "restarts the editor on macOS when its processes exceed the memory limit", ctx do
+    test = self()
+
+    log =
+      capture_log(fn ->
+        start_supervised!(
+          engine(ctx, %{
+            lost: fn -> send(test, :lost) end,
+            mac_memory_limit: 80 * 1_048_576,
+            mac_memory_check: 100
+          })
+        )
+
+        wait_for(fn -> Engine.status() == :ready end)
+        assert_received :lost
+        {:ok, first} = Engine.current()
+        assert get(first, "/leak") == "leaked"
+
+        assert_receive :lost, 10_000
+        wait_for(fn -> match?({:ok, %{key: key}} when key != first.key, Engine.current()) end)
+        {:ok, second} = Engine.current()
+        assert get(second, "/healthcheck") == "true"
+        stop_supervised!(Engine)
+      end)
+
+    assert log =~ "exceeded memory limit"
   end
 end

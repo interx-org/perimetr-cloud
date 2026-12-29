@@ -24,7 +24,12 @@ defmodule PerimetrCloud.OutsideTest do
     cfg = %{"home" => home, "copies" => Path.join(home, "copies"), "keep" => 3}
     config = Path.join(home, "config.json")
     File.write!(config, Jason.encode!(Map.put(cfg, "name", "kept")))
-    options = [path: tools <> ":/usr/bin:/bin", same_disk: fn _, _ -> false end]
+
+    options = [
+      path: tools <> ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+      same_disk: fn _, _ -> false end
+    ]
+
     %{top: top, home: home, tools: tools, disk: disk, cfg: cfg, options: options, config: config}
   end
 
@@ -63,7 +68,10 @@ defmodule PerimetrCloud.OutsideTest do
         ~S(set -o pipefail; gpg --batch --pinentry-mode loopback --passphrase-file "$1" -d "$2" | tar -x -C "$3")
 
       assert {_, 0} =
-               System.cmd("bash", ["-c", open, "-", key, stored, out], stderr_to_stdout: true)
+               System.cmd("bash", ["-c", open, "-", key, stored, out],
+                 env: [{"PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"}],
+                 stderr_to_stdout: true
+               )
 
       assert File.read!(Path.join([out, @tag_name, "files/contract.txt"])) == "SECRET CONTRACT"
       File.rm!(stored)
@@ -116,13 +124,40 @@ defmodule PerimetrCloud.OutsideTest do
 
   test "a missing program is named together with its package", c do
     options = [path: c.tools]
-    assert_raise Refused, ~r/apt install gnupg/, fn -> send_copy(c, c.disk, options) end
+    gpg_hint = if Files.mac?(), do: ~r/brew install gnupg/, else: ~r/apt install gnupg/
+    ssh_hint = if Files.mac?(), do: ~r/brew install openssh/, else: ~r/apt install openssh-client/
+    assert_raise Refused, gpg_hint, fn -> send_copy(c, c.disk, options) end
     tool(c.tools, "gpg", "exit 1")
     File.rm!(Path.join(c.tools, "ssh"))
 
-    assert_raise Refused, ~r/apt install openssh-client/, fn ->
+    assert_raise Refused, ssh_hint, fn ->
       send_copy(c, "nas:/copies", options)
     end
+  end
+
+  test "works with BSD sync (no -d) and shasum -a 256 without sha256sum", c do
+    bsd = Path.join(c.top, "bsd-bin")
+    File.mkdir_p!(bsd)
+    search = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+    for name <- ~w(sh bash cat rm mv ls test mkfifo tee tar gpg) do
+      exe = :os.find_executable(to_charlist(name), to_charlist(search))
+      assert exe, "missing #{name}"
+      File.ln_s!(to_string(exe), Path.join(bsd, name))
+    end
+
+    if shasum = :os.find_executable(~c"shasum", to_charlist(search)) do
+      File.ln_s!(to_string(shasum), Path.join(bsd, "shasum"))
+    else
+      sha = to_string(:os.find_executable(~c"sha256sum", to_charlist(search)))
+      tool(bsd, "shasum", "[ \"$1\" = -a ] && [ \"$2\" = 256 ] && shift 2 && exec #{sha} \"$@\"")
+    end
+
+    # BSD /bin/sync on macOS rejects `-d` with exit status > 0.
+    tool(bsd, "sync", "[ $# -eq 0 ] || { echo 'usage: sync' >&2; exit 64; }")
+
+    assert send_copy(c, c.disk, path: bsd) =~ "Outside copy ready: " <> name()
+    assert File.ls!(c.disk) == [name()]
   end
 
   test "a folder on the same disk is not an outside copy", c do
