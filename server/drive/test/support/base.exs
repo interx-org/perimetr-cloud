@@ -20,6 +20,7 @@ defmodule DriveQA.Base do
 
   def put(key, value), do: :ets.insert(__MODULE__, {key, value})
   def interface, do: get(:interface)
+  def repo, do: get(:repo)
 
   defp get(key) do
     case :ets.lookup(__MODULE__, key) do

@@ -6,7 +6,7 @@
   const state = document.getElementById('file-state'), problem = document.getElementById('file-problem');
   const {csrf, page, type} = root.dataset, write = 'write' in root.dataset;
   const tool = name => root.querySelector(`[data-tool=${name}]`), group = name => root.querySelector('.file-' + name);
-  let {id, version} = root.dataset, scale = 0, busy = false, note = '';
+  let {id, version} = root.dataset, scale = 0, busy = false, note = '', kept = false;
   // The edit: quarter turns to the right, then the part that stays, as fractions of
   // the turned picture. Nothing is computed twice from an already reduced picture.
   const WHOLE = {x: 0, y: 0, w: 1, h: 1};
@@ -134,8 +134,27 @@
   };
   for (const button of root.querySelectorAll('[data-tool]')) button.addEventListener('click', () => { if (!busy) actions[button.dataset.tool](); });
 
+  const post = async (path, options) => {
+    const response = await fetch(path, {method: 'POST', credentials: 'same-origin', redirect: 'error', ...options});
+    const answer = await response.json().catch(() => ({}));
+    return response.ok ? answer : {error: root.dataset.silent, ...answer, version: 0};
+  };
+  const whole = blob => post(root.dataset.content, {
+    body: blob,
+    headers: {'Content-Type': 'application/octet-stream', 'X-CSRF-Token': csrf, 'File-Id': id, 'File-Version': version, 'File-Page': page}
+  });
+  // A site that takes only small pieces. If the file has changed, the picture goes beside it.
+  async function parts(blob, beside = '') {
+    const step = (name, query, body) => post(`${root.dataset.upload}${name}?${new URLSearchParams(query)}`, {body});
+    const file = {file: id, version, beside, size: blob.size}, upload = await step('', {...file, fresh: 1});
+    let answer = upload;
+    for (let at = 0; !answer.error && at < blob.size; at = answer.offset) answer = await step('/chunk', {id: upload.id, offset: at}, blob.slice(at, at + upload.block));
+    if (!answer.error) answer = await step('/finish', {...file, id: upload.id});
+    return answer.reason === 'conflict' && !beside ? parts(blob, '1') : answer;
+  }
+
   async function save() {
-    if (!changed() || cut || busy) return;
+    if (!changed() || cut || busy || kept) return;
     busy = true;
     for (const button of root.querySelectorAll('button[data-tool]')) button.disabled = true;
     tell('saving');
@@ -147,21 +166,20 @@
       full.width = full.height = 0;
       if (blob?.type === type) {
         reason = root.dataset.silent;
-        const response = await fetch('/drive/content', {
-          method: 'POST', credentials: 'same-origin', redirect: 'error', body: blob,
-          headers: {'Content-Type': 'application/octet-stream', 'X-CSRF-Token': csrf, 'File-Id': id, 'File-Version': version, 'File-Page': page}
-        });
-        const answer = await response.json().catch(() => ({}));
+        const answer = await (root.dataset.upload ? parts(blob) : whole(blob));
         reason = answer.error || reason;
-        if (response.ok && answer.version) {
+        if (answer.version) {
           reason = '';
           version = String(answer.version);
           if (answer.copy) move(answer);
-          shown = await load();
+          // It lies in a copy that this person does not see.
+          if (answer.kept) kept = true;
+          else shown = await load();
         }
       }
     } catch {}
     busy = false;
+    if (kept) { note = root.dataset.kept; tell('saved'); return; }
     for (const button of root.querySelectorAll('button[data-tool]')) button.disabled = false;
     if (reason) tell('unsaved', reason);
     else { turns = 0; part = WHOLE; draw(); tell('saved', shown ? '' : root.dataset.failed); }
@@ -171,18 +189,19 @@
     return new Promise(done => {
       picture.onload = () => done(true);
       picture.onerror = () => done(false);
-      picture.src = `/drive/content?id=${id}&version=${version}`;
+      picture.src = `${root.dataset.content}?id=${id}&version=${version}`;
     });
   }
   function move(copy) {
     id = copy.copy;
     note = root.dataset.copied.replace('%{name}', () => copy.name);
     document.getElementById('file-name').textContent = copy.name;
-    document.getElementById('file-history').href = '/drive/history?id=' + id;
-    document.getElementById('file-download').href = '/drive/download?id=' + id;
+    const {open, download, history: versions} = root.dataset, link = document.getElementById('file-history');
+    if (link) link.href = versions + id;
+    document.getElementById('file-download').href = download + id;
     const back = document.querySelector('#language-form [name=return_to]');
-    if (back) back.value = '/drive/open?id=' + id;
-    history.replaceState(history.state, '', '/drive/open?id=' + id);
+    if (back) back.value = open + id;
+    history.replaceState(history.state, '', open + id);
   }
 
   document.addEventListener('keydown', event => {
@@ -214,11 +233,12 @@
   }, {passive: false});
   sheet.addEventListener('dblclick', () => { if (!cut) zoom(scale ? 0 : 1); });
   addEventListener('resize', layout);
-  addEventListener('beforeunload', event => { if (changed()) event.preventDefault(); });
+  const unsaved = () => busy || changed() && !kept;
+  addEventListener('beforeunload', event => { if (unsaved()) event.preventDefault(); });
 
   // The windows of the desktop clients close a document this way. A picture is only
   // saved by its button, so a change that is not saved stays the person's decision.
-  window.perimetrClose = () => { document.body.dataset.close = changed() || busy ? 'unsaved' : 'saved'; };
+  window.perimetrClose = () => { document.body.dataset.close = unsaved() ? 'unsaved' : 'saved'; };
   window.perimetrStay = () => { delete document.body.dataset.close; };
 
   picture.decode().then(() => { draw(); document.body.dataset.ready = 'yes'; }, () => {

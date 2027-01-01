@@ -5,6 +5,7 @@
 // PerimetrCloud.Outside, PerimetrCloud.Restore and PerimetrCloud.Handover.
 //   <programs>\control\perimetr-control.exe                 the window
 //   <programs>\control\perimetr-control.exe status          address, version, documents, copies
+//   <programs>\control\perimetr-control.exe address [IP]    move the server to a new IP (optional 2nd arg: CIDRs)
 //   <programs>\control\perimetr-control.exe copy            make a copy now without stopping the server
 //   <programs>\control\perimetr-control.exe outside PLACE   send every nightly copy, encrypted, to PLACE
 //   <programs>\control\perimetr-control.exe restore COPY    restore a local copy or a .tar.gpg file (key on stdin)
@@ -19,6 +20,9 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -39,6 +43,7 @@ static class Program
         "Периметр Облако, сервер\r\n\r\n" +
         "  perimetr-control.exe                  окно управления сервером\r\n" +
         "  perimetr-control.exe status           адрес, версия, редактор, копии\r\n" +
+        "  perimetr-control.exe address [IP]     сменить IP-адрес сервера (необяз. 2-й арг. — сети)\r\n" +
         "  perimetr-control.exe copy             сделать копию сейчас без остановки сервера\r\n" +
         "  perimetr-control.exe outside ПАПКА    также шифровать ночные копии на другой диск\r\n" +
         "  perimetr-control.exe restore КОПИЯ    восстановить копию или файл .tar.gpg (пароль со входа)\r\n" +
@@ -69,6 +74,19 @@ static class Program
             if (args.Length == 1 && args[0] == "status")
             {
                 output.WriteLine(server.Read().Text());
+                return 0;
+            }
+            if ((args.Length >= 1 && args.Length <= 3) && args[0] == "address")
+            {
+                string ip = args.Length >= 2 ? args[1] : null;
+                string clients = args.Length == 3 ? args[2] : null;
+                string problem = server.ChangeAddress(ip, clients, output.WriteLine);
+                if (problem != null)
+                {
+                    output.WriteLine(problem);
+                    return 1;
+                }
+                output.WriteLine("Готово. Новый адрес: " + (server.Read().Address ?? ""));
                 return 0;
             }
             if (args.Length == 1 && args[0] == "copy")
@@ -169,16 +187,17 @@ static class Program
 
 class State
 {
-    public string Service, Address, Version, Documents, Code, Failure, CopyFailure;
+    public string Service, Ip, SuggestedIp, Address, Version, Documents, Code, Failure, CopyFailure, AddressFailure;
     public string OutsideTarget, OutsideLast;
     // The shared place of two systems; the unfinished data of the other one, and when it was written.
     public string Place, Waiting, WaitingTime, PlaceFailure;
-    public bool Answers;
+    public bool Answers, MissingAddress;
     public List<string> Copies = new List<string>();
 
     public string Summary()
     {
         if (Answers) return "Сервер работает";
+        if (MissingAddress && Ip != null) return "Сервер остановлен: у этого компьютера больше нет адреса " + Ip;
         return Service == "Running" ? "Сервер запускается или не отвечает" : "Сервер остановлен";
     }
 
@@ -194,10 +213,12 @@ class State
         var text = new StringBuilder();
         text.AppendLine(Summary());
         text.AppendLine("Адрес: " + (Address ?? "неизвестен"));
+        if (MissingAddress) text.AppendLine("Сменить адрес сервера: perimetr-control.exe address " + (SuggestedIp ?? "<новый IP>"));
         if (Version != null) text.AppendLine("Версия: " + Version);
         text.AppendLine("Редактор документов: " + (Documents ?? "остановлен"));
         text.AppendLine("Код входа ожидает владельца: " + (Code == null ? "нет" : "да"));
         text.AppendLine("Копии вне сервера: " + OutsideSummary());
+        if (AddressFailure != null) text.AppendLine("Последняя смена адреса не выполнена: " + AddressFailure);
         if (CopyFailure != null) text.AppendLine("Последняя операция копирования не выполнена: " + CopyFailure);
         if (Failure != null) text.AppendLine("Последнее восстановление не выполнено: " + Failure);
         if (Place != null) text.AppendLine("Общая папка систем: " + Place);
@@ -255,13 +276,17 @@ class Installed
         var state = new State();
         try { using (var c = new ServiceController(Name)) state.Service = c.Status.ToString(); }
         catch (InvalidOperationException) { state.Service = "Missing"; }
+        state.Ip = Ip();
         state.Address = Address();
         state.Answers = state.Address != null && Answers(state.Address);
+        state.MissingAddress = !state.Answers && state.Ip != null && !HasLocalAddress(state.Ip);
+        if (state.MissingAddress) state.SuggestedIp = SuggestLocalAddress();
         state.Version = CurrentBuild();
         state.Documents = ReadDocuments(state.Answers);
         state.Code = Closed(Path.Combine(data, "state", "data"), "setup.code");
         state.Failure = Closed(service, "restore-failed.txt");
         state.CopyFailure = Closed(service, "copy-failed.txt");
+        state.AddressFailure = Closed(service, "address-failed.txt");
         state.OutsideTarget = Field(Closed(data, "config.json"), "outside");
         if (state.OutsideTarget != null)
         {
@@ -375,6 +400,32 @@ class Installed
     {
         return Ask("handover-request.json", "{\"accept\":" + Json(digest) + "}", null, "handover-failed.txt",
             "Данные другой системы загружаются", "Данные не взяты. Причина: ", tell);
+    }
+
+    public string ChangeAddress(string ip, string clients, Action<string> tell)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(ip)) parts.Add("\"ip\":" + Json(ip.Trim()));
+        if (!string.IsNullOrWhiteSpace(clients)) parts.Add("\"clients\":" + Json(clients.Trim()));
+        string json = "{" + string.Join(",", parts.ToArray()) + "}";
+        string problem = Ask("address.json", json, null, "address-failed.txt",
+            "Сервер переключается на новый адрес и выпускает сертификат от прежнего CA",
+            "Адрес не изменён. Причина: ", tell);
+        if (problem == null)
+        {
+            string connect = Closed(data, "connect.json");
+            if (!string.IsNullOrEmpty(connect))
+            {
+                try { File.WriteAllText(Path.Combine(programs, "connect.json"), connect, new UTF8Encoding(false)); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            if (!string.IsNullOrWhiteSpace(clients) && Regex.IsMatch(clients.Trim(), "^[0-9./,]+$"))
+            {
+                Run("netsh.exe", "advfirewall firewall set rule name=" + Quote(Name + " Server") + " new remoteip=" + clients.Trim());
+            }
+        }
+        return problem;
     }
 
     public UpdateManifest CheckUpdate(string baseUrl, out string problem)
@@ -568,11 +619,31 @@ class Installed
         return failure == null ? null : refused + failure;
     }
 
+    // A copy, also the nightly one, runs inside the service and would break off with it.
+    // Its mark is written by PerimetrCloud.Nightly; a start of the service removes an old one.
+    string AfterCopy(ServiceController c, Action<string> tell)
+    {
+        var clock = Stopwatch.StartNew();
+        bool told = false;
+        while (true)
+        {
+            c.Refresh();
+            if (c.Status != ServiceControllerStatus.Running || Closed(service, "copying.txt") == null) return null;
+            if (clock.Elapsed.TotalHours > 2)
+                return "Резервная копия идёт больше двух часов. Ничего не изменено. Посмотрите журнал.";
+            if (!told) tell("Идёт резервная копия, сервер остановится после неё");
+            told = true;
+            Thread.Sleep(2000);
+        }
+    }
+
     // Leaves a request to the service, which does it at its start. Returns the reason of a failure, or null.
     string Ask(string file, string json, Action beforeWrite, string failed, string doing, string refused, Action<string> tell)
     {
         using (var c = new ServiceController(Name))
         {
+            string wait = AfterCopy(c, tell);
+            if (wait != null) return wait;
             tell("Сервер сохраняет открытые документы и останавливается");
             if (c.Status != ServiceControllerStatus.Stopped)
             {
@@ -594,11 +665,21 @@ class Installed
                 Thread.Sleep(2000);
             }
             string failure = Closed(service, failed);
+            if (failure != null)
+            {
+                c.Refresh();
+                if (c.Status != ServiceControllerStatus.Running) return refused + failure;
+            }
             tell("Сервер запускается");
             clock.Restart();
             string address;
             while ((address = Address()) == null || !Answers(address))
             {
+                if (failure != null)
+                {
+                    c.Refresh();
+                    if (c.Status != ServiceControllerStatus.Running) return refused + failure;
+                }
                 if (clock.Elapsed.TotalMinutes > 3) return (failure == null ? "" : failure + ". ") + "Сервер не ответил. Посмотрите журнал.";
                 Thread.Sleep(1000);
             }
@@ -631,12 +712,67 @@ class Installed
         return DateTime.TryParse(time, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out at) ? at.ToString("dd.MM.yyyy HH:mm") : time;
     }
 
+    string Ip()
+    {
+        string json = Closed(data, "connect.json") ?? "";
+        var ip = Regex.Match(json, "\"ip\":\"([0-9.]+)\"");
+        return ip.Success ? ip.Groups[1].Value : null;
+    }
+
     string Address()
     {
         string json = Closed(data, "connect.json") ?? "";
         var ip = Regex.Match(json, "\"ip\":\"([0-9.]+)\"");
         var port = Regex.Match(json, "\"port\":([0-9]+)");
         return ip.Success && port.Success ? "https://" + ip.Groups[1].Value + ":" + port.Groups[1].Value + "/" : null;
+    }
+
+    static bool IsPrivateIPv4(IPAddress addr)
+    {
+        if (addr == null || addr.AddressFamily != AddressFamily.InterNetwork) return false;
+        byte[] b = addr.GetAddressBytes();
+        return b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168);
+    }
+
+    public static bool HasLocalAddress(string text)
+    {
+        IPAddress wanted;
+        if (!IPAddress.TryParse(text ?? "", out wanted)) return false;
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                foreach (var uni in nic.GetIPProperties().UnicastAddresses)
+                    if (uni.Address.Equals(wanted)) return true;
+            }
+        }
+        catch (NetworkInformationException) { return true; }
+        return false;
+    }
+
+    public static string SuggestLocalAddress()
+    {
+        string fallback = null;
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up ||
+                    nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                var props = nic.GetIPProperties();
+                bool hasGw = props.GatewayAddresses.Count > 0;
+                foreach (var uni in props.UnicastAddresses)
+                {
+                    if (!IsPrivateIPv4(uni.Address)) continue;
+                    if (hasGw) return uni.Address.ToString();
+                    if (fallback == null) fallback = uni.Address.ToString();
+                }
+            }
+        }
+        catch (NetworkInformationException) { }
+        return fallback;
     }
 
     static bool Answers(string address)
@@ -706,7 +842,7 @@ class Main : Form
     readonly Label codeTitle = new Label();
     readonly ListView copies = new ListView();
     readonly Button copyNow = new Button(), outside = new Button(), restore = new Button(), restoreFile = new Button();
-    readonly Button share = new Button(), accept = new Button(), update = new Button(), refresh = new Button(), log = new Button();
+    readonly Button changeAddress = new Button(), share = new Button(), accept = new Button(), update = new Button(), refresh = new Button(), log = new Button();
     State seen;
     bool busy;
 
@@ -750,13 +886,14 @@ class Main : Form
         outside.Text = "Копии вне сервера…";
         restore.Text = "Восстановить выбранную…";
         restoreFile.Text = "Восстановить из файла…";
+        changeAddress.Text = "Адрес сервера…";
         share.Text = "Общие данные систем…";
         accept.Text = "Взять данные другой системы…";
         update.Text = "Обновить сервер…";
         refresh.Text = "Обновить";
         log.Text = "Журнал";
         accept.Visible = false;
-        foreach (var b in new[] { copyNow, outside, restore, restoreFile, share, accept, update, refresh, log })
+        foreach (var b in new[] { copyNow, outside, restore, restoreFile, changeAddress, share, accept, update, refresh, log })
         {
             b.AutoSize = true;
             b.Padding = new Padding(6, 2, 6, 2);
@@ -765,13 +902,14 @@ class Main : Form
         outside.Click += (s, e) => ConfigureOutside();
         restore.Click += (s, e) => Restore();
         restoreFile.Click += (s, e) => RestoreFromFile();
+        changeAddress.Click += (s, e) => ChangeAddress();
         share.Click += (s, e) => Share();
         accept.Click += (s, e) => Accept();
         update.Click += (s, e) => UpdateServer();
         refresh.Click += (s, e) => Reload();
         log.Click += (s, e) => ShowLog();
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
-        buttons.Controls.AddRange(new Control[] { copyNow, outside, restore, restoreFile, share, accept, update, refresh, log });
+        buttons.Controls.AddRange(new Control[] { copyNow, outside, restore, restoreFile, changeAddress, share, accept, update, refresh, log });
         foreach (var row in new Control[] { summary, address, details, codeTitle, code, title, copies, step, buttons })
         {
             table.RowStyles.Add(row == copies ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
@@ -793,7 +931,7 @@ class Main : Form
         bool settled = seen != null && seen.Answers && seen.Code == null;
         copyNow.Enabled = outside.Enabled = !busy && settled;
         restore.Enabled = !busy && copies.SelectedItems.Count == 1;
-        restoreFile.Enabled = refresh.Enabled = log.Enabled = share.Enabled = accept.Enabled = update.Enabled = !busy;
+        restoreFile.Enabled = changeAddress.Enabled = refresh.Enabled = log.Enabled = share.Enabled = accept.Enabled = update.Enabled = !busy;
     }
 
     async void Reload() { await Work("Проверка сервера", Load); }
@@ -811,6 +949,9 @@ class Main : Form
         info.AppendLine();
         info.Append("Копии вне сервера: ").Append(state.OutsideSummary());
         if (state.Place != null) info.AppendLine().Append("Общая папка систем: ").Append(state.Place);
+        if (state.MissingAddress)
+            info.AppendLine().Append("Сменился IP-адрес компьютера. Чтобы переключить сервер на ")
+                .Append(state.SuggestedIp ?? "новый адрес").Append(", нажмите «Адрес сервера…».");
         details.Text = info.ToString();
         codeTitle.Visible = code.Visible = state.Code != null;
         code.Text = state.Code ?? "";
@@ -894,6 +1035,24 @@ class Main : Form
             string problem = await Task.Run(() => server.RestoreArchive(archive, key, t => BeginInvoke((Action)(() => step.Text = t))));
             await Load();
             MessageBox.Show(this, problem ?? "Данные восстановлены. Откройте адрес сервера и введите код входа из этого окна.", Text,
+                MessageBoxButtons.OK, problem == null ? MessageBoxIcon.Information : MessageBoxIcon.Error);
+        });
+    }
+
+    async void ChangeAddress()
+    {
+        string ip, clients;
+        using (var window = new AddressWindow(Font, seen == null ? null : seen.Ip, seen == null ? null : seen.SuggestedIp))
+        {
+            if (window.ShowDialog(this) != DialogResult.OK) return;
+            ip = window.Ip;
+            clients = window.Clients;
+        }
+        await Work("Смена адреса сервера", async () =>
+        {
+            string problem = await Task.Run(() => server.ChangeAddress(ip, clients, t => BeginInvoke((Action)(() => step.Text = t))));
+            await Load();
+            MessageBox.Show(this, problem ?? "Адрес сервера обновлён. Данные, пароли и корневой сертификат сохранены.", Text,
                 MessageBoxButtons.OK, problem == null ? MessageBoxIcon.Information : MessageBoxIcon.Error);
         });
     }
@@ -1121,6 +1280,51 @@ class SharedWindow : Form
         table.Controls.Add(code, 0, 4);
         table.Controls.Add(buttons, 0, 5);
         foreach (Control wide in new Control[] { about, first, second, code, buttons }) table.SetColumnSpan(wide, 2);
+        Controls.Add(table);
+        AcceptButton = ok;
+        CancelButton = cancel;
+    }
+}
+
+class AddressWindow : Form
+{
+    readonly TextBox ip = new TextBox(), clients = new TextBox();
+
+    public string Ip { get { return ip.Text.Trim(); } }
+    public string Clients { get { return clients.Text.Trim(); } }
+
+    public AddressWindow(Font font, string currentIp, string suggestedIp)
+    {
+        Text = "Адрес сервера";
+        Font = font;
+        AutoScaleMode = AutoScaleMode.Font;
+        ClientSize = new Size(560, 260);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = MinimizeBox = ShowInTaskbar = false;
+        StartPosition = FormStartPosition.CenterParent;
+
+        var table = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 1 };
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var about = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(520, 0),
+            Text = "Сервер переключится на новый IPv4-адрес этого компьютера и выпустит сертификат от прежнего корневого CA (документы, пароли и доверие сертификату сохраняются)."
+        };
+        var ipLabel = new Label { AutoSize = true, Text = "Новый IP-адрес этого компьютера:", Margin = new Padding(3, 10, 3, 2) };
+        var clientsLabel = new Label { AutoSize = true, Text = "Разрешённые сети (необязательно, например 192.168.1.0/24):", Margin = new Padding(3, 10, 3, 2) };
+        ip.Text = suggestedIp ?? currentIp ?? Installed.SuggestLocalAddress() ?? "";
+        ip.Dock = clients.Dock = DockStyle.Fill;
+        var ok = new Button { Text = "Сменить адрес", AutoSize = true };
+        var cancel = new Button { Text = "Отмена", AutoSize = true, DialogResult = DialogResult.Cancel };
+        ok.Click += (s, e) =>
+        {
+            if (Ip == "") MessageBox.Show(this, "Укажите IP-адрес этого компьютера.", Text);
+            else DialogResult = DialogResult.OK;
+        };
+        var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 10, 0, 0) };
+        buttons.Controls.AddRange(new Control[] { ok, cancel });
+        table.Controls.AddRange(new Control[] { about, ipLabel, ip, clientsLabel, clients, buttons });
         Controls.Add(table);
         AcceptButton = ok;
         CancelButton = cancel;

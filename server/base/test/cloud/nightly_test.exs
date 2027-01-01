@@ -103,6 +103,40 @@ defmodule PerimetrCloud.NightlyTest do
     assert_received {:DOWN, ^ref, _, _, _}
   end
 
+  # The control program on Windows waits for it before it stops the service.
+  test "a running copy is marked, whoever asked for it and however it ends", c do
+    service = Path.join(c.home, "service")
+    File.mkdir_p!(service)
+    mark = Path.join(service, "copying.txt")
+
+    {:ok, pid} =
+      Nightly.start_link(
+        home: c.home,
+        copy_first: 1,
+        copy_check: 60_000,
+        copy_retry: 60_000,
+        request_check: 20
+      )
+
+    assert_receive {:copy, _, nightly}, 5000
+    # An empty file reads as none there.
+    assert String.trim(File.read!(mark)) != ""
+    send(nightly, :fail)
+    eventually(fn -> not File.exists?(mark) end)
+
+    File.write!(Path.join(service, "copy-request.json"), ~s({"action":"copy"}))
+    assert_receive {:copy, _, asked}, 5000
+    assert File.exists?(mark)
+    send(asked, {:done, tag(DateTime.utc_now())})
+    eventually(fn -> not File.exists?(mark) end)
+
+    File.write!(Path.join(service, "copy-request.json"), ~s({"action":"copy"}))
+    assert_receive {:copy, _, _}, 5000
+    assert File.exists?(mark)
+    GenServer.stop(pid, :shutdown, 5000)
+    refute File.exists?(mark)
+  end
+
   @tag :unix
   test "a server with its own timer keeps it", c do
     File.write!(Path.join(c.home, "config.json"), ~s({"name":"perimetr-cloud"}))

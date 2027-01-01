@@ -8,6 +8,7 @@ defmodule PerimetrCloud.CLI do
   Perimetr Cloud
 
     perimetr status              address, version, documents, copies
+    perimetr address [IP]        move this server to its new IP (--clients CIDR,...)
     perimetr copy                make a copy now
     perimetr outside PLACE       also send every nightly copy, encrypted, to PLACE:
                                  /folder on another disk or user@host:/folder
@@ -96,6 +97,21 @@ defmodule PerimetrCloud.CLI do
   end
 
   defp command(["status"], home, _), do: status(Install.load!(home))
+
+  defp command(["address" | args], home, _) do
+    {opts, rest} = OptionParser.parse!(args, strict: [ip: :string, clients: :string])
+
+    opts =
+      case {opts[:ip], rest} do
+        {_, []} -> opts
+        {nil, [ip]} -> Keyword.put(opts, :ip, ip)
+        _ -> raise OptionParser.ParseError, reason: :invalid, option: Enum.join(rest, " ")
+      end
+
+    Install.readdress!(Install.load!(home), opts)
+    status(Install.load!(home))
+  end
+
   defp command(["copy"], home, _), do: System.part(:backup).scheduled(Install.load!(home))
 
   defp command(["outside", target], home, _),
@@ -155,11 +171,22 @@ defmodule PerimetrCloud.CLI do
   defp again(home, revision, opts) do
     need!(!opts[:from_copy], "this folder already has data; choose another --home")
     cfg = Install.load!(home)
+    need!(opts[:port] in [nil, cfg["port"]], "this data uses port #{cfg["port"]}")
+    readdress? = opts[:ip] != nil or opts[:clients] != nil
 
     cond do
-      cfg["revision"] != revision -> Update.run(cfg, revision)
-      Install.present?(home) -> IO.puts("This version is already installed.")
-      true -> Install.start!(cfg)
+      cfg["revision"] != revision ->
+        Update.run(cfg, revision)
+        if readdress?, do: Install.readdress!(Install.load!(home), opts)
+
+      readdress? ->
+        Install.readdress!(cfg, opts)
+
+      Install.present?(home) ->
+        IO.puts("This version is already installed.")
+
+      true ->
+        Install.start!(cfg)
     end
   end
 
@@ -299,9 +326,21 @@ defmodule PerimetrCloud.CLI do
   defp status(cfg) do
     copies = System.part(:backup).list(cfg["copies"])
     active = Install.active(cfg)
+    missing = not Install.host().usable?(cfg["ip"])
+    suggested = Install.host().suggest() || "<new IP>"
+    fix = Path.join(cfg["home"], "perimetr") <> " address " <> suggested
 
-    row("Address", "https://#{cfg["ip"]}:#{cfg["port"]}/")
-    row("Service", active)
+    row(
+      "Address",
+      "https://#{cfg["ip"]}:#{cfg["port"]}/" <>
+        if(missing, do: " (this server no longer has #{cfg["ip"]})", else: "")
+    )
+
+    row(
+      "Service",
+      if(missing, do: "#{active}; to use the new address, run: #{fix}", else: active)
+    )
+
     row("Version", Install.build(cfg["revision"]))
     row("Documents", documents(active, Runtime.status(cfg["home"])))
 

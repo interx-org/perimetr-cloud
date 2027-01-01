@@ -5,7 +5,7 @@ import {createHash, webcrypto} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../priv/save.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../priv/upload.js', import.meta.url), 'utf8');
 const block = 1048576;
 
 function browser(file, fetch) {

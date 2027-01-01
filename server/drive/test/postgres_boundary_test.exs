@@ -20,7 +20,7 @@ defmodule PerimetrDrive.PostgresBoundaryTest do
   end
 
   test "SQL passes values separately and scopes and bounds visible metadata" do
-    p = %{workspace_id: "qa_space", account_id: "qa_user"}
+    p = %{workspace_id: "qa_space", account_id: "qa_user", external: false}
     id = String.duplicate("b", 32)
 
     n = %{
@@ -131,7 +131,7 @@ defmodule PerimetrDrive.PostgresBoundaryTest do
   end
 
   test "path and tombstone operations stay qualified, indexed and parameterized" do
-    p = %{workspace_id: "space", account_id: "actor"}
+    p = %{workspace_id: "space", account_id: "actor", external: false}
 
     q = fn sql, params ->
       send(self(), {sql, params})

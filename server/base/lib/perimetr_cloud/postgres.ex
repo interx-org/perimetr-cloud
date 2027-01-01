@@ -446,12 +446,24 @@ defmodule PerimetrCloud.Postgres do
     [
       "GRANT USAGE ON SCHEMA perimetr_drive TO #{@app}",
       "GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA perimetr_drive TO #{@app}",
-      "GRANT UPDATE(head,content_key,modified,name,name_key,parent_id,removed,removed_by) ON perimetr_drive.nodes TO #{@app}",
+      "GRANT UPDATE(head,content_key,modified,name,name_key,parent_id,owner_id,removed,removed_by) ON perimetr_drive.nodes TO #{@app}",
       "GRANT UPDATE(access_level) ON perimetr_drive.grants TO #{@app}",
       "GRANT UPDATE(account_id,token,expires) ON perimetr_drive.locks TO #{@app}",
       "GRANT DELETE ON perimetr_drive.grants,perimetr_drive.devices,perimetr_drive.locks TO #{@app}",
       "GRANT UPDATE(received,expires,published), DELETE ON perimetr_drive.uploads TO #{@app}"
     ]
+  end
+
+  @doc """
+  Gives the application what this release needs and an earlier one did not have. Repeating
+  it changes nothing, and the earlier release does not mind if the update is taken back.
+  """
+  def permit!(state, port, ident) do
+    session(state, port, ident, @app, fn run ->
+      run.("GRANT UPDATE(owner_id) ON perimetr_drive.nodes TO #{@app}")
+    end)
+
+    :ok
   end
 
   defp session(state, port, ident, database, work) do

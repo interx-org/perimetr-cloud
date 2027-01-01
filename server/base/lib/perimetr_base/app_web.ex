@@ -1,19 +1,19 @@
 defmodule PerimetrBase.AppWeb do
   @moduledoc false
-  # The desktop program: sign-in, documents and versions. Its files go over DAV
+  # The desktop program: sign-in, documents, versions and search. Its files go over DAV
   # with the same token. Router and LanAdapter have already checked TLS, the
   # client network and Host. A page of another site cannot send this content type
   # or header, and no cookie counts here. Only "open" is a form: the window of the
   # program sends its grant with it, see DrivePages.
   import Plug.Conn
   alias PerimetrBase.{Computers, DB, Drive, DriveDocs, DriveEditor, DriveFiles, DrivePages}
-  alias PerimetrBase.{DriveWeb, Endpoint, Gate, Locale, RuntimeConfig}
+  alias PerimetrBase.{DriveSearch, DriveWeb, Endpoint, Gate, Locale, RuntimeConfig}
 
   @limit 8192
   @form "application/x-www-form-urlencoded"
 
   def call(%{method: "POST", path_info: ["app", op]} = conn)
-      when op in ~w(login logout docs page open versions rollback) do
+      when op in ~w(login logout docs page open versions rollback search) do
     form = op == "open"
 
     with :ok <- origin(conn),
@@ -164,7 +164,34 @@ defmodule PerimetrBase.AppWeb do
     end
   end
 
+  # The first part of a path is the folder as the program shows it.
+  defp act("search", %{"q" => q} = p, ctx, token) do
+    with true <- Map.keys(p) -- ~w(q page) == [],
+         {:ok, found} <- DriveSearch.find(ctx.session, q, Map.get(p, "page", 1)),
+         {:ok, {_, roots}} <- Drive.entrance(token) do
+      labels = Map.new(roots, &{&1.id, &1.label})
+      # A folder may have been closed in between.
+      items = for %{root_id: root} = n <- found.items, labels[root], do: item(n, labels[root])
+      {:ok, %{total: found.total, waiting: found.waiting, items: items}}
+    else
+      false -> {:error, :invalid_input}
+      error -> error
+    end
+  end
+
   defp act(_, _, _, _), do: {:error, :invalid_input}
+
+  defp item(n, label) do
+    %{
+      id: n.id,
+      kind: n.kind,
+      name: n.name,
+      version: n.version,
+      path: [label | tl(n.path)],
+      state: n.state,
+      snippet: for({kind, text} <- n.snippet, do: [text, kind == :hit])
+    }
+  end
 
   defp json(conn, status, data),
     do:

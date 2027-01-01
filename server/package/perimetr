@@ -19,7 +19,7 @@ case ${1-} in
     sh "$work/install.sh" --update --home "$home" "$@"
     exit
     ;;
-  prepare | install | copy | outside | share | join | accept | uninstall)
+  prepare | install | address | copy | outside | share | join | accept | uninstall)
     # One change at a time, also when the nightly copy begins now.
     if [ -z "${PERIMETR_LOCKED-}" ]; then
       if command -v flock >/dev/null 2>&1; then

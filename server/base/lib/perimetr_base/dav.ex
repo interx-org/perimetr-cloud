@@ -414,6 +414,14 @@ defmodule PerimetrBase.DAV do
     xml(c, 507, ~s(<D:error xmlns:D="DAV:">#{condition}</D:error>))
   end
 
+  # The move would open something to a client who does not see it now. Windows and macOS only
+  # say that it is forbidden. Programs that show the answer have the reason here.
+  defp failure(c, :new_viewers) do
+    reason = "Эта папка открыта клиенту. Перенос сюда показал бы ему то, чего он сейчас не видит."
+    condition = ~s(<P:new-viewers xmlns:P="urn:perimetr:drive">#{reason}</P:new-viewers>)
+    xml(c, 403, ~s(<D:error xmlns:D="DAV:">#{condition}</D:error>))
+  end
+
   defp failure(c, :method), do: c |> put_resp_header("allow", @allow) |> send_resp(405, "")
 
   defp failure(c, reason) do

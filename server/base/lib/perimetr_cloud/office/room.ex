@@ -13,6 +13,7 @@ defmodule PerimetrCloud.Office.Room do
   """
   use GenServer, restart: :temporary
   alias PerimetrBase.{I18n, Locale}
+  alias PerimetrCloud.External.Places
   alias PerimetrCloud.Office.{Legacy, Package, Pdf, Pending}
   require Logger
 
@@ -33,15 +34,29 @@ defmodule PerimetrCloud.Office.Room do
   # all the time. Without a pause the first unsaved change waits at most 30 s.
   @quiet 3_000
   @longest 30_000
+  # Sessions of all people from outside together, of one client and of one person.
+  @outside 32
+  @outside_client div(@outside, 2)
+  @outside_each 5
+
   # An accepted command without its callback counts as failed after this time.
   @answer 60_000
   # A change and the command take different ways. Newer changes are saved again.
   @grace 500
   @retry [5_000, 15_000, 30_000, 60_000]
+  # How long a page has for its last edits when the space of a client is used up.
+  @last_edits 120_000
+  # How often the Drive is asked again whether somebody outside may see a file.
+  @ask 5_000
+  # How often work that waits for a place in the Drive asks for one.
+  @place 30_000
 
   # A room with any of these keeps its document until the engine has ended it.
   @unsettled ~w(uncertain escrow receipt pending_digest detached recovering copy leaving
                 retained restart_blocked storage_full)a
+
+  # Why the Drive takes no copy, although nothing is wrong with it.
+  @no_place [:copies]
 
   @kinds %{
     "docx" => "word",
@@ -52,8 +67,8 @@ defmodule PerimetrCloud.Office.Room do
     "xls" => "cell",
     "ppt" => "slide"
   }
-  @mine "Документ уже открыт у вас для правки. Вернитесь в то окно или закройте его и откройте документ снова."
-  @full "Документ уже правят двое. Откройте его снова, когда один из них закончит."
+  @mine {"docs.mine", %{}}
+  @full {"docs.two", %{}}
 
   defstruct [
     :key,
@@ -94,7 +109,34 @@ defmodule PerimetrCloud.Office.Room do
     :pending_digest,
     :retry_at,
     :copy,
+    # The grant of the one who works on alone after the other has lost the right.
+    :heir,
+    # The record of the last work while the Drive has no place for a copy of it: `short` says
+    # whether there are too many `:copies` already. One is enough, because every export is the
+    # whole document. `place_at` is when to ask again.
+    :spare,
+    :short,
+    :place_at,
+    # Whether somebody outside may see a file that is open with real names: nil as far as we
+    # know, `{:ask, at}` while the Drive has not answered, `:wait` once they may, or
+    # `{:asked, nonce}` while the engine says whether it holds anything newer.
+    :exposed,
     users: [],
+    # The file is open to somebody outside: the engine knows no name of anybody, because it
+    # writes them into comments and tells them to the other editor. The real ones are here
+    # for employees, see `Relay`.
+    neutral: false,
+    labels: %{},
+    # The client of each author from outside.
+    clients: %{},
+    # Who of the editors is far beyond the space of their client, and when their edits end.
+    # Until then their page saves the last ones and opens the document again to read it.
+    over: %{},
+    # When each editor changed something last.
+    typed: %{},
+    # The private records of this room, each with the authors whose edits no save had
+    # confirmed when it was written.
+    records: %{},
     passed: %{},
     recoverable: [],
     held: [],
@@ -107,11 +149,15 @@ defmodule PerimetrCloud.Office.Room do
     configured: false,
     closed: false,
     stopped: false,
+    # Ended with everything saved. The page gets this code and asks to open the document again.
+    reopen: nil,
     detached: false,
     recovering: false,
     retained: false,
     restart_blocked: false,
-    storage_full: false
+    storage_full: false,
+    # Records of earlier documents that wait in the same way, the oldest first.
+    waits: []
   ]
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -128,7 +174,8 @@ defmodule PerimetrCloud.Office.Room do
               sessions: %{},
               # The secret part of the callback address of each room.
               tags: %{},
-              # Rooms whose authors lost their rights. Late exports are only kept.
+              # Rooms whose authors lost their rights. Late exports are only kept, or saved
+              # beside the file for the one who still has the right.
               quarantine: %{},
               # Confirmed and left rooms. Their last export must hold nothing new.
               settled: %{},
@@ -236,10 +283,28 @@ defmodule PerimetrCloud.Office.Room do
     end
   end
 
+  # The real names for this session by the name in the engine, or nil if there is nothing to
+  # tell: employees get all of them, and somebody from outside only their own.
+  defp call({:labels, sid}, _, s) do
+    labels =
+      case session(s, sid) do
+        {%{external: false}, %{neutral: true} = d} ->
+          Map.new(d.labels, fn {ident, {label, _}} -> {ident, label} end)
+
+        {%{cap: cap}, %{neutral: true} = d} ->
+          for {ident, ^cap} <- d.users, {_, own} <- [d.labels[ident]], into: %{}, do: {ident, own}
+
+        _ ->
+          nil
+      end
+
+    {:reply, labels, s}
+  end
+
   # The page only asks. That never renews a session or a grant.
   defp call({:notice, sid}, _, s) do
     {status, s} = notice(s, sid)
-    {:reply, status, done(s)}
+    {:reply, if(ending?(s, sid, status), do: "limit", else: status), done(s)}
   end
 
   defp call({:save_now, sid}, _, s) do
@@ -282,11 +347,17 @@ defmodule PerimetrCloud.Office.Room do
 
   # False if the session ended after its rights were checked: nothing may pass then.
   defp call({:changed, sid}, _, s) do
+    now = s.now.()
+
     case session(s, sid) do
+      # The page has had the time for its last edits, see `spacious/2`.
+      {%{edit: true} = row, %{closed: false} = d} when now >= :erlang.map_get(row.cap, d.over) ->
+        {:reply, false, s}
+
       {%{edit: true} = row, %{closed: false} = d} ->
-        now = s.now.()
         later = if d.auto, do: d.later || now, else: d.later
-        d = %{d | farewell: nil, changed: now, first: d.first || now, later: later}
+        typed = for {ident, cap} <- d.users, cap == row.cap, into: d.typed, do: {ident, now}
+        d = %{d | farewell: nil, changed: now, first: d.first || now, later: later, typed: typed}
         {:reply, true, done(put(s, row.key, d))}
 
       {_, %{closed: false}} ->
@@ -381,7 +452,7 @@ defmodule PerimetrCloud.Office.Room do
     if s.settled[key] do
       {:reply, :ok, done(late_end(s, key, "no changes"))}
     else
-      {reply, s} = event(s, key, fn s -> {:ok, :ok, close(s, key)} end)
+      {reply, s} = event(s, key, fn s -> {:ok, :ok, parted(s, key)} end)
       {:reply, reply, done(s)}
     end
   end
@@ -461,6 +532,12 @@ defmodule PerimetrCloud.Office.Room do
   end
 
   # Before the service stops: whether every change has a receipt. Saves the rest.
+  defp call(:held, _, s) do
+    now = s.now.()
+    parted = for {_, %{spare: path, until: until}} <- s.quarantine, path && until > now, do: path
+    {:reply, held(s) ++ parted, s}
+  end
+
   defp call(:drain, _, s) do
     now = s.now.()
 
@@ -488,6 +565,19 @@ defmodule PerimetrCloud.Office.Room do
          Enum.all?([s.rooms, s.sessions, s.tags, s.quarantine, s.settled], &(&1 == %{})),
        do: {:stop, :normal, s},
        else: {:noreply, s}
+  end
+
+  # Somebody outside may see more than before, perhaps this file too. The question waits for
+  # the end of the transaction that did it.
+  defp info(:shared, s) do
+    s =
+      Enum.reduce(s.rooms, s, fn {key, d}, s ->
+        if not d.closed and not d.neutral and d.writer != nil and d.exposed == nil,
+          do: ask_shown(s, key, s.now.()),
+          else: s
+      end)
+
+    {:noreply, done(s)}
   end
 
   defp info({:transfer, ref}, %{transfer: %{ref: ref}} = s), do: {:noreply, step(s)}
@@ -524,8 +614,10 @@ defmodule PerimetrCloud.Office.Room do
 
     rooms =
       Map.reject(s.rooms, fn {key, d} ->
-        d.closed and not busy?(s, key) and not (d.stopped and d.until > now)
+        d.closed and not busy?(s, key) and not ((d.stopped or d.reopen != nil) and d.until > now)
       end)
+
+    open = Map.filter(s.sessions, fn {_, row} -> match?(%{closed: false}, rooms[row.key]) end)
 
     sessions = Map.filter(s.sessions, fn {_, row} -> is_map_key(rooms, row.key) end)
     s = %{s | rooms: rooms, sessions: sessions}
@@ -533,15 +625,26 @@ defmodule PerimetrCloud.Office.Room do
     names =
       Enum.concat([
         for({sid, _} <- s.sessions, do: {:session, sid}),
+        for({sid, _} <- open, do: {:seat, sid}),
         for({key, _} <- s.tags, do: {:room, key}),
-        for({key, %{closed: false}} <- s.rooms, do: {:open, key})
+        for({key, %{closed: false}} <- s.rooms, do: {:open, key}),
+        for(
+          {sid, %{external: {client, user}}} <- open,
+          do: {:outside, {client, user, sid}}
+        )
       ])
       |> MapSet.new()
 
     for name <- MapSet.difference(s.registered, names), do: Registry.unregister(@registry, name)
 
+    # A session says whose it is if the person is from outside.
+    value = fn
+      {:session, sid} -> s.sessions[sid].external || nil
+      _ -> nil
+    end
+
     for name <- MapSet.difference(names, s.registered),
-        do: {:ok, _} = Registry.register(@registry, name, nil)
+        do: {:ok, _} = Registry.register(@registry, name, value.(name))
 
     %{s | registered: names}
   end
@@ -558,9 +661,18 @@ defmodule PerimetrCloud.Office.Room do
       ident = "#{info.user}-#{PerimetrCloud.Files.random(6)}"
       d = s.rooms[at]
       edit = info.edit
-      d = %{d | users: d.users ++ [{ident, cap}], writer: d.writer || (edit && cap) || nil}
+
+      d = %{
+        d
+        | users: d.users ++ [{ident, cap}],
+          writer: d.writer || (edit && cap) || nil,
+          labels: Map.put(d.labels, ident, {info.label, info.own}),
+          clients: if(info.external, do: Map.put(d.clients, ident, info.client), else: d.clients)
+      }
+
       now = s.now.()
-      row = %{key: at, cap: cap, until: now + @idle, edit: edit}
+      external = info.external and {info.client, info.user}
+      row = %{key: at, cap: cap, until: now + @idle, edit: edit, external: external}
       tag = s.tags[at] || %{tag: PerimetrCloud.Files.random(32)}
       s = put(s, at, d)
       s = put_in(s.sessions[sid], row)
@@ -584,6 +696,7 @@ defmodule PerimetrCloud.Office.Room do
           # Only for our page, so not a part of what is signed for the engine.
           config = if note = note(info), do: Map.put(config, :note, note), else: config
           config = Map.merge(config, Map.take(info, [:convert, :unreadable, :locked]))
+          config = if external, do: Map.put(config, :picture, Places.picture()), else: config
           {:ok, sid, config, put(s, at, d)}
 
         _ ->
@@ -626,7 +739,7 @@ defmodule PerimetrCloud.Office.Room do
     with {:ok, s} <- settle_priors(s, info, now) do
       {keep, drop} =
         Map.split_with(s.rooms, fn {_, d} ->
-          busy?(s, d.key) or
+          busy?(s, d.key) or (d.closed and d.reopen != nil and d.until > now) or
             (not d.closed and (d.until > now or d.uncertain != nil) and
                not (d.writer == nil and d.v < info.version and d.ext != "pdf"))
         end)
@@ -639,15 +752,37 @@ defmodule PerimetrCloud.Office.Room do
       s = done(release(%{s | rooms: keep, sessions: sessions}, stale))
 
       with true <-
-             (count(:session) < @rooms and count(:open) < @rooms) || {:error, :unavailable, s},
+             (count(:seat) < @rooms and count(:open) < @rooms) || {:error, :unavailable, s},
+           :ok <- few(info),
            {:ok, at, s} <-
              if(info.edit, do: join(s, info, now, Map.keys(s.rooms)), else: {:ok, nil, s}) do
         if at, do: {:ok, info, at, s}, else: create(s, cap, info, key, now)
       else
         # A PDF opens for reading beside its only editor.
         {:reading, note, s} -> create(s, cap, reading(info, note), key, now)
+        {:many, why} -> {:error, {:occupied, text(info, why)}, s}
         error -> error
       end
+    end
+  end
+
+  # Employees always find room beside the people from outside, and the people of one client
+  # beside those of another.
+  defp few(%{external: false}), do: :ok
+
+  defp few(%{client: client, user: user}) do
+    cond do
+      count(:outside, {client, user, :_}) >= @outside_each ->
+        {:many, {"docs.many_own", %{"limit" => @outside_each}}}
+
+      count(:outside, {client, :_, :_}) >= @outside_client ->
+        {:many, {"docs.many_client", %{"limit" => @outside_client}}}
+
+      count(:outside) >= @outside ->
+        {:many, {"docs.many_all", %{}}}
+
+      true ->
+        :ok
     end
   end
 
@@ -662,6 +797,7 @@ defmodule PerimetrCloud.Office.Room do
 
   defp text(info, {key, values}) do
     lang = info[:lang] || "ru"
+    key = I18n.key(key, info[:external] == true)
     Locale.with_locale({lang, lang}, fn -> I18n.t(key, values) end)
   end
 
@@ -777,8 +913,11 @@ defmodule PerimetrCloud.Office.Room do
             not d.configured or d.launch != nil or d.ext != ext(info.name) ->
               {:error, :unavailable, s}
 
+            length(d.users) >= 2 and info.external and not d.neutral ->
+              {:reading, {"docs.guest_wait", %{}}, s}
+
             length(d.users) >= 2 ->
-              {:error, {:occupied, if(own, do: @mine, else: @full)}, s}
+              {:many, if(own, do: @mine, else: @full)}
 
             true ->
               meet(s, d, info, own, now, rest)
@@ -809,10 +948,22 @@ defmodule PerimetrCloud.Office.Room do
         own = own or peer.user == info.user
 
         case {d.ext, own} do
-          {"pdf", true} -> {:reading, {"docs.pdf_mine", %{}}, s}
-          {"pdf", false} -> {:reading, {"docs.pdf_busy", %{"name" => peer.label}}, s}
-          {_, true} -> {:error, {:occupied, @mine}, s}
-          _ -> {:ok, key, s}
+          {"pdf", true} ->
+            {:reading, {"docs.pdf_mine", %{}}, s}
+
+          {"pdf", false} ->
+            name = if info.external, do: peer.role, else: peer.label
+            {:reading, {"docs.pdf_busy", %{"name" => name}}, s}
+
+          {_, true} ->
+            {:many, @mine}
+
+          # The engine knows the names here. The room ends as soon as all is saved.
+          _ when info.external and not d.neutral ->
+            {:reading, {"docs.guest_wait", %{}}, s}
+
+          _ ->
+            {:ok, key, s}
         end
 
       _ ->
@@ -837,6 +988,7 @@ defmodule PerimetrCloud.Office.Room do
         type: type,
         v: info.version,
         hash: hash,
+        neutral: info.shown,
         until: now + @idle
       }
 
@@ -872,7 +1024,8 @@ defmodule PerimetrCloud.Office.Room do
     editor = %{
       mode: if(edit, do: "edit", else: "view"),
       lang: info[:lang] || "ru",
-      user: %{id: ident, name: info.label},
+      # Nobody shares the room of a reader, and nothing of it is saved.
+      user: %{id: ident, name: if(edit and d.neutral, do: info.role, else: info.own)},
       customization: %{forcesave: true, autosave: true, plugins: false}
     }
 
@@ -893,7 +1046,8 @@ defmodule PerimetrCloud.Office.Room do
   end
 
   # Exports without a receipt from before a restart become a separate copy, or
-  # turn out to be published. Only their own authors, all present, can do that.
+  # turn out to be published. Only their own authors, all present, can do that, or the
+  # owner of the folder if one of the authors can never come again.
   defp restore(s, key) do
     d = s.rooms[key]
 
@@ -904,12 +1058,12 @@ defmodule PerimetrCloud.Office.Room do
 
   defp restore(s, key, path) do
     d = s.rooms[key]
-    held = for {_, %{closed: false} = r} <- s.rooms, p <- [r.escrow | r.held], do: p
     grants = Map.new(d.users, fn {ident, cap} -> {account(ident), cap} end)
 
-    with false <- path in held,
+    with false <- path in held(s),
          {:ok, %{"file" => file, "ext" => ext} = meta, raw} when file == d.file and ext == d.ext <-
            Pending.read(s.state, path),
+         false <- left(s, d, path, meta, raw, grants),
          %{"submitter" => who, "authors" => authors} when is_map_key(grants, who) <- meta do
       cond do
         who not in authors or length(authors) > 2 or Enum.uniq(authors) != authors ->
@@ -925,13 +1079,59 @@ defmodule PerimetrCloud.Office.Room do
               Logger.notice("Docs: unresolved export settled: #{notice}")
               put(s, key, %{d | notice: notice, recoverable: List.delete(d.recoverable, path)})
 
-            :error ->
+            {:error, reason} when reason in @no_place ->
+              put(s, key, wait(d, path, reason, s.now.()))
+
+            {:error, _} ->
               Logger.warning("Docs: private export retained")
               put(s, key, %{d | restart_blocked: true})
           end
       end
     else
+      {:ok, s} -> s
       _ -> s
+    end
+  end
+
+  # The records that a document which is still open works with.
+  defp held(s),
+    do:
+      for(
+        {_, %{closed: false} = r} <- s.rooms,
+        path <- [r.escrow, r.spare | r.held],
+        path,
+        do: path
+      )
+
+  # Each of them is the work of another document from before. Nothing says that a newer one
+  # holds all of an older one, so every one waits for a copy of its own.
+  defp wait(d, path, reason, now),
+    do: %{d | waits: List.delete(d.waits, path) ++ [path], short: reason, place_at: now + @place}
+
+  # The Drive decides whether one of those present may have it.
+  defp left(s, d, path, %{"authors" => authors} = meta, raw, grants) do
+    with false <- Enum.all?(authors, &is_map_key(grants, &1)),
+         {:ok, parts} <- Package.parts(d.ext, raw),
+         record = %{
+           submitter: meta["submitter"],
+           authors: authors,
+           version: meta["version"],
+           name: meta["original_name"],
+           upload: meta["upload"],
+           request: Package.request_id(parts),
+           data: raw
+         },
+         {:ok, result} <-
+           Enum.find_value(grants, fn {_, cap} ->
+             with {:error, _} <- base(s, :left, cap, record), do: nil
+           end) do
+      Pending.delete(path)
+      Logger.notice("Docs: work of an author who has left saved separately")
+      notice = if result[:state] == :committed, do: d.notice, else: :copy
+      d = %{d | notice: notice, recoverable: List.delete(d.recoverable, path)}
+      {:ok, put(s, d.key, d)}
+    else
+      _ -> false
     end
   end
 
@@ -948,13 +1148,16 @@ defmodule PerimetrCloud.Office.Room do
            base(s, :restart_begin, cap, args |> Map.merge(request) |> Map.merge(named)) do
       case result do
         %{state: :committed, version: version} ->
-          if meta["upload"] && version == meta["version"] + 1, do: {:ok, :live}, else: :error
+          if meta["upload"] && version == meta["version"] + 1,
+            do: {:ok, :live},
+            else: {:error, :failed}
 
         _ ->
           with {:ok, _} <- copy(s, d, cap, result, raw, args, peer), do: {:ok, :copy}
       end
     else
-      _ -> :error
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :failed}
     end
   end
 
@@ -966,16 +1169,18 @@ defmodule PerimetrCloud.Office.Room do
   end
 
   # Uploads a separate copy, unless the receipt already names one.
-  defp copy(s, d, cap, result, data, args, peer) do
+  defp copy(s, d, cap, result, data, args, peer, silent \\ %{}) do
     result =
       with %{upload: upload} <- result,
            :ok <- blocks(s, :recovery_chunk, cap, upload, data, peer),
-           {:ok, result} <- base(s, :recovery_finish, cap, Map.put(args, :upload, upload)),
+           args = args |> Map.put(:upload, upload) |> Map.merge(silent),
+           {:ok, result} <- base(s, :recovery_finish, cap, args),
            do: result
 
     case result do
       %{version: 1, id: id} when id != d.file -> {:ok, id}
-      _ -> :error
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :failed}
     end
   end
 
@@ -1032,25 +1237,30 @@ defmodule PerimetrCloud.Office.Room do
     d = s.rooms[key]
 
     if d.writer && length(d.users) > 1 do
-      Enum.reduce_while(d.users, {:ok, s}, fn {_, cap}, {:ok, s} ->
-        case base(s, :check, cap) do
-          {:ok, %{edit: true} = v} when v.version == d.v and v.id == d.file -> {:cont, {:ok, s}}
-          {:ok, %{edit: true}} -> {:halt, {:error, :failed, s}}
-          {:ok, _} -> {:halt, {:error, :denied, s}}
-          {:error, reason} -> {:halt, {:error, reason, s}}
+      answers =
+        for {_, cap} <- d.users do
+          case base(s, :check, cap) do
+            {:ok, %{edit: true} = v} when v.version == d.v and v.id == d.file -> :ok
+            {:ok, %{edit: true}} -> :failed
+            {:ok, _} -> :denied
+            {:error, reason} -> reason
+          end
         end
-      end)
-      |> case do
-        # Delayed callbacks are kept, but neither author may publish now.
-        {:error, :denied, s} -> {:error, :denied, s |> isolate(key) |> close(key)}
-        result -> result
+
+      cond do
+        # Delayed callbacks are kept, but nothing goes into the file any more. This comes
+        # first: a file that has changed too asks for a copy, and that needs both of them.
+        :denied in answers -> {:error, :denied, s |> isolate(key) |> close(key)}
+        reason = Enum.find(answers, &(&1 != :ok)) -> {:error, reason, s}
+        true -> {:ok, s}
       end
     else
       {:ok, s}
     end
   end
 
-  # Only the binding of the callbacks is remembered, not the lost grants.
+  # Only the binding of the callbacks is remembered, not the lost grants. If one of two
+  # authors still has the right, see inherit/2, theirs stays for the last exports.
   defp isolate(s, key) do
     d = s.rooms[key]
     now = s.now.()
@@ -1061,8 +1271,74 @@ defmodule PerimetrCloud.Office.Room do
       else: %{
         s
         | quarantine:
-            Map.put(kept, key, %{d | until: now + @late, uncertain: nil, escrow: nil, held: []})
+            Map.put(
+              kept,
+              key,
+              inherit(s, %{
+                d
+                | until: now + @late,
+                  uncertain: nil,
+                  escrow: nil,
+                  held: [],
+                  spare: nil,
+                  waits: []
+              })
+            )
       }
+  end
+
+  # One of two authors has lost the right. When a save has confirmed everything they typed,
+  # all else that the engine still sends is the work of the other one, who needs nobody for
+  # it. Otherwise it may hold edits of both. Nothing can tell these apart, and they must not
+  # go under the name of the other one, so both names stay bound. The same counts for every
+  # record of an earlier export: a text that was taken back since is in no save.
+  defp inherit(s, %{users: [_, _]} = d) do
+    # A file that has changed since says nothing against the right.
+    right? = fn {_, cap} ->
+      case base(s, :check, cap) do
+        {:ok, %{edit: edit}} -> edit
+        {:error, reason} -> reason == :conflict
+      end
+    end
+
+    with {[{stay, cap}], [{gone, _}]} <- Enum.split_with(d.users, right?),
+         false <- account(gone) in unconfirmed(d) do
+      Logger.info("Docs: one author lost the right, the other one inherits")
+      q = %{d | users: [{stay, cap}], passed: Map.put(d.passed, gone, stay), heir: cap}
+      both = Enum.sort([account(gone), account(stay)])
+      for {path, open} <- d.records, account(gone) not in open, do: adopt(s, q, path, both)
+      q
+    else
+      _ -> d
+    end
+  end
+
+  defp inherit(_, d), do: d
+
+  defp unconfirmed(d) do
+    for {ident, _} <- d.users,
+        last = d.typed[ident],
+        d.stored == nil or last > d.stored,
+        do: account(ident)
+  end
+
+  # A record of both becomes one of the heir, and a copy beside the file if the Drive takes
+  # it now. Its upload was never published, or the room would know.
+  defp adopt(s, %{users: [{ident, _}]} = q, path, both) do
+    with {:ok, %{"authors" => ^both} = meta, raw} <- Pending.read(s.state, path),
+         {:ok, parts} <- Package.parts(q.ext, raw) do
+      e = %{user: ident, data: raw, digest: :crypto.hash(:sha256, raw), parts: parts}
+      former = %{q | v: meta["version"], name: meta["original_name"]}
+
+      with false <- same?(q, e), {:ok, own} <- write(s, former, e, nil) do
+        Pending.delete(path)
+        beside(s, q, own)
+      else
+        # The file already holds this.
+        true -> Pending.delete(path)
+        _ -> Logger.warning("Docs: private record still names both authors")
+      end
+    end
   end
 
   defp detach(s, key), do: put(s, key, %{s.rooms[key] | detached: true})
@@ -1072,14 +1348,46 @@ defmodule PerimetrCloud.Office.Room do
     s |> put(key, %{d | closed: true}) |> release(for {_, cap} <- d.users, do: cap)
   end
 
+  # The engine has ended the document. A page that is still there, for example without a
+  # connection, hears for as long as after `reopen/2` that its work is not in the file.
+  defp parted(s, key) do
+    s = close(s, key)
+    d = s.rooms[key]
+
+    code =
+      cond do
+        d.reopen -> d.reopen
+        d.spare -> "copies_end"
+        d.copy -> "copy_end"
+        true -> nil
+      end
+
+    if code,
+      do: put(s, key, %{d | reopen: code, exposed: nil, until: s.now.() + @late}),
+      else: s
+  end
+
   # A repeated request must not evict a live author or reader.
   defp release(s, caps) do
     live = for {_, %{closed: false} = d} <- s.rooms, {_, cap} <- d.users, do: cap
-    for cap <- Enum.uniq(caps) -- live, do: base(s, :release, cap)
+    heirs = for {_, %{heir: cap}} when cap != nil <- s.quarantine, do: cap
+    for cap <- Enum.uniq(caps) -- (live ++ heirs), do: base(s, :release, cap)
     s
   end
 
   ## What the page is told
+
+  # A page that has other trouble hears of that first, and saves later.
+  defp ending?(s, sid, status) do
+    case session(s, sid) do
+      {%{cap: cap}, %{over: over}} ->
+        is_map_key(over, cap) and
+          status not in ~w(denied stopped reopen reopen_copy copy_end copies_end pending full)
+
+      _ ->
+        false
+    end
+  end
 
   defp notice(s, sid) do
     case session(s, sid) do
@@ -1092,6 +1400,9 @@ defmodule PerimetrCloud.Office.Room do
           {:error, :failed} -> {"pending", s}
           _ -> {"stopped", s}
         end
+
+      {_, %{reopen: code}} when code != nil ->
+        {code, s}
 
       {row, %{closed: false} = d} ->
         if row.until > s.now.(), do: {standing(s, row, d), s}, else: {"denied", s}
@@ -1119,6 +1430,7 @@ defmodule PerimetrCloud.Office.Room do
       {:error, :conflict} ->
         cond do
           d.storage_full -> "full"
+          d.short -> short(d)
           d.retained or d.escrow != nil -> "pending"
           d.copy -> "copy"
           true -> "conflict"
@@ -1127,11 +1439,20 @@ defmodule PerimetrCloud.Office.Room do
       _ ->
         cond do
           d.storage_full -> "full"
+          d.short -> short(d)
           d.restart_blocked or d.retained or d.uncertain != nil or d.escrow != nil -> "pending"
           d.copy -> "copy"
           row.edit and d.notice == :live -> to_string(save_state(d))
           true -> to_string(d.notice)
         end
+    end
+  end
+
+  # Only what is on the disk is told to wait there.
+  defp short(d) do
+    case save_state(d) do
+      state when state in [:live, :saved] -> to_string(d.short)
+      state -> to_string(state)
     end
   end
 
@@ -1146,6 +1467,10 @@ defmodule PerimetrCloud.Office.Room do
     Enum.reduce(Map.keys(s.rooms), s, fn key, s ->
       d = s.rooms[key]
       d = if d.auto && now >= d.auto.until, do: unsaved(d, now, 2), else: d
+      s = put(s, key, d)
+      s = if match?({:ask, _}, d.exposed), do: ask_shown(s, key, now), else: s
+      s = ask_exposed(s, key, now)
+      d = s.rooms[key]
       due = d.urgent or now - (d.changed || now) >= @quiet or now - (d.first || now) >= @longest
 
       if d.closed or d.writer == nil or d.first == nil or d.auto != nil or
@@ -1195,6 +1520,11 @@ defmodule PerimetrCloud.Office.Room do
           %{farewell: {sid, ^nonce}} ->
             calm = state == :none and finished?(s, d, sid)
             put(s, key, %{d | farewell: if(calm, do: {sid, :confirmed})})
+
+          %{exposed: {:asked, ^nonce}} ->
+            if state == :none and all_saved?(s, d) and map_size(s.settled) < @kept,
+              do: reopen(s, d),
+              else: put(s, key, %{d | exposed: {:wait, now + @quiet}})
 
           %{auto: %{nonce: ^nonce}} when state not in [:sent, :unknown] ->
             put(
@@ -1276,10 +1606,99 @@ defmodule PerimetrCloud.Office.Room do
   defp finished?(s, d, sid) do
     row = s.sessions[sid]
 
-    not d.closed and d.configured and row != nil and row.key == d.key and d.writer == row.cap and
-      match?([{_, cap}] when cap == row.cap, d.users) and save_state(d) in [:saved, :live] and
+    row != nil and row.key == d.key and d.writer == row.cap and
+      match?([{_, cap}] when cap == row.cap, d.users) and calm?(s, d)
+  end
+
+  # Everything that was typed here is in the Drive, and nothing is under way.
+  defp calm?(s, d) do
+    not d.closed and d.configured and save_state(d) in [:saved, :live] and
       d.auto == nil and d.export_ok != false and d.notice == :live and d.held == [] and
       Enum.all?(@unsettled, &(Map.fetch!(d, &1) in [nil, false])) and not busy?(s, d.key)
+  end
+
+  # The same, but it may be saved beside the file. Work from before this document that waits
+  # for something is none of it.
+  defp all_saved?(s, d) do
+    beside = %{recovering: false, detached: false, copy: nil, restart_blocked: false}
+    notice = if d.notice in [:copy, :await_peer], do: :live, else: d.notice
+    calm?(s, d |> Map.merge(beside) |> Map.put(:notice, notice))
+  end
+
+  # Whether somebody outside may see the file. No answer is no reason to go on with the names,
+  # so the question is repeated. If the file has changed since, or has another name or place,
+  # these grants cannot tell any more, and then it counts as open if there are clients at all.
+  defp ask_shown(s, key, now) do
+    d = s.rooms[key]
+
+    due =
+      case d.exposed do
+        nil -> true
+        {:ask, at} -> now >= at
+        _ -> false
+      end
+
+    if due and not d.closed do
+      answers =
+        Enum.map(d.users, fn {_, cap} ->
+          case base(s, :info, cap) do
+            {:ok, %{shown: shown}} -> shown
+            {:error, :conflict} -> clients?(s, cap)
+            {:error, reason} -> reason
+          end
+        end)
+
+      exposed =
+        cond do
+          true in answers -> :wait
+          false in answers -> nil
+          :failed in answers -> {:ask, now + @ask}
+          # Nobody here has the right any more, which ends the document anyway.
+          true -> nil
+        end
+
+      if exposed == :wait, do: Logger.info("Docs: the file is open to somebody outside now")
+      put(s, key, %{d | exposed: exposed})
+    else
+      s
+    end
+  end
+
+  defp clients?(s, cap) do
+    case base(s, :clients, cap) do
+      {:ok, %{any: any}} -> any
+      {:error, reason} -> reason
+    end
+  end
+
+  # A document with real names, whose file somebody outside may see now, ends at the first
+  # moment when nothing in it is unsaved. The engine has the last word, like at a goodbye.
+  defp ask_exposed(s, key, now) do
+    d = s.rooms[key]
+
+    due =
+      case d.exposed do
+        :wait -> true
+        {:wait, at} -> now >= at
+        _ -> false
+      end
+
+    if due and all_saved?(s, d) do
+      nonce = nonce()
+      s |> put(key, %{d | exposed: {:asked, nonce}}) |> force_save(key, nonce)
+    else
+      s
+    end
+  end
+
+  # The pages stay for the reason. What the engine still sends holds nothing new, or is kept.
+  defp reopen(s, d) do
+    Logger.info("Docs: a document with names was ended to be opened again")
+    until = s.now.() + @late
+    s = %{s | settled: Map.put(s.settled, d.key, %{d | until: until})}
+    s = close(s, d.key)
+    code = if d.copy, do: "reopen_copy", else: "reopen"
+    put(s, d.key, %{s.rooms[d.key] | reopen: code, exposed: nil, until: until})
   end
 
   defp settle(s, d) do
@@ -1334,7 +1753,7 @@ defmodule PerimetrCloud.Office.Room do
             close(s, key)
 
           true ->
-            s
+            place(s, key, now)
         end
       end)
 
@@ -1347,6 +1766,52 @@ defmodule PerimetrCloud.Office.Room do
         quarantine: alive.(s.quarantine),
         settled: alive.(s.settled)
     }
+  end
+
+  # Somebody may have made a place meanwhile.
+  defp place(s, key, now) do
+    case s.rooms[key] do
+      %{place_at: at, waits: waits} = d when at != nil and at <= now ->
+        s = put(s, key, %{d | place_at: now + @place})
+        s = if d.spare, do: place_own(s, key), else: s
+
+        # What was there before starts from the file as it is now. A room whose file has
+        # changed has only its own work to save. The next one takes the rest.
+        if d.recovering or d.detached or d.closed,
+          do: placed(s, key),
+          else:
+            waits
+            |> Enum.reduce(put(s, key, %{s.rooms[key] | waits: []}), &restore(&2, key, &1))
+            |> placed(key)
+
+      _ ->
+        s
+    end
+  end
+
+  defp placed(s, key) do
+    case s.rooms[key] do
+      %{spare: nil, waits: []} = d -> put(s, key, %{d | short: nil, place_at: nil})
+      _ -> s
+    end
+  end
+
+  defp place_own(s, key) do
+    d = s.rooms[key]
+
+    with {:ok, %{"submitter" => who}, raw} <- Pending.read(s.state, d.spare),
+         {ident, cap} <- Enum.find(d.users, fn {ident, _} -> account(ident) == who end),
+         {:ok, parts} <- Package.parts(d.ext, raw),
+         digest = :crypto.hash(:sha256, raw),
+         e = %{key: key, cap: cap, user: ident, data: raw, digest: digest, parts: parts},
+         e = Map.merge(e, %{position: d.position, status: 6}),
+         {:error, :conflict, s} <- rights(s, e),
+         {:ok, s} <- make_copy(s, e) do
+      s
+    else
+      {:error, _, s} -> s
+      _ -> s
+    end
   end
 
   defp retry(s, key, now) do
@@ -1456,7 +1921,8 @@ defmodule PerimetrCloud.Office.Room do
         answer(s, e, result)
 
       s.quarantine[e.key] ->
-        answer(retain(s, s.quarantine[e.key], e), e, :error)
+        {result, s} = outlive(s, e)
+        answer(s, e, result)
 
       d == nil ->
         answer(s, e, :error)
@@ -1471,9 +1937,18 @@ defmodule PerimetrCloud.Office.Room do
 
         d = open(s, e.key)
 
-        if d && d.uncertain == nil,
-          do: accept(s, e),
-          else: answer(retain(s, s.rooms[e.key], e), e, :error)
+        cond do
+          d && d.uncertain == nil ->
+            accept(s, e)
+
+          # Meanwhile one of the authors has lost the right.
+          d == nil && match?(%{heir: <<_::binary>>}, s.quarantine[e.key]) ->
+            {result, s} = outlive(s, e)
+            answer(s, e, result)
+
+          true ->
+            answer(retain(s, s.rooms[e.key], e), e, :error)
+        end
 
       true ->
         accept(s, e)
@@ -1521,9 +1996,12 @@ defmodule PerimetrCloud.Office.Room do
   end
 
   defp divert(s, e, :denied) do
-    s = isolate(s, e.key)
-    held = s.quarantine[e.key]
-    answer(if(held, do: retain(s, held, e), else: s), e, :error)
+    {result, s} = s |> isolate(e.key) |> outlive(e)
+
+    # The engine has ended the document. Its records wait for the next one of their authors,
+    # who may get the right back, and not for this one.
+    ended = e.status == 2 and is_map_key(s.quarantine, e.key) and open(s, e.key) != nil
+    answer(if(ended, do: close(s, e.key), else: s), e, result)
   end
 
   defp divert(s, e, :failed), do: answer(retain(s, s.rooms[e.key], e), e, :error)
@@ -1555,9 +2033,8 @@ defmodule PerimetrCloud.Office.Room do
     cond do
       s.rooms[e.key].closed ->
         # The rights ended between two blocks.
-        s = %{s | transfer: nil}
-        held = s.quarantine[e.key]
-        answer(if(held, do: retain(s, held, e), else: s), e, :error)
+        {result, s} = outlive(%{s | transfer: nil}, e)
+        answer(s, e, result)
 
       offset >= byte_size(e.data) ->
         finish(%{s | transfer: nil}, e, upload)
@@ -1598,7 +2075,8 @@ defmodule PerimetrCloud.Office.Room do
         digest: e.digest,
         parts: e.parts,
         position: e.position,
-        closing: e.status == 2
+        closing: e.status == 2,
+        work: unconfirmed(d)
       }
 
       s = put(s, e.key, %{d | not_sent: nil, receipt: upload, uncertain: uncertain})
@@ -1616,7 +2094,8 @@ defmodule PerimetrCloud.Office.Room do
           end
 
         {:error, :denied} ->
-          s = put(s, e.key, %{s.rooms[e.key] | uncertain: nil})
+          d = s.rooms[e.key]
+          s = put(s, e.key, %{d | uncertain: nil})
 
           s =
             case check_room(s, e.key) do
@@ -1624,6 +2103,7 @@ defmodule PerimetrCloud.Office.Room do
               {:error, _, s} -> s
             end
 
+          # Nothing was published.
           divert(s, e, :denied)
 
         {:error, :failed} ->
@@ -1647,7 +2127,8 @@ defmodule PerimetrCloud.Office.Room do
     fields = %{upload: upload, expected: u.v, total: u.size}
 
     with {:ok, peer} <- peer(d, u.cap),
-         {:ok, %{version: version}} <- base(s, :finish, u.cap, Map.merge(fields, peer)) do
+         fields = fields |> Map.merge(peer) |> Map.merge(silent(d, peer, u.work)),
+         {:ok, %{version: version}} <- base(s, :finish, u.cap, fields) do
       if version == u.v + 1, do: {:ok, version}, else: {:error, :failed}
     end
   end
@@ -1661,6 +2142,33 @@ defmodule PerimetrCloud.Office.Room do
       _ -> {:error, :failed}
     end
   end
+
+  # After every save: who has brought more than their client may store, by a wide margin. A
+  # question without an answer is asked again after the next one.
+  defp spacious(s, d) do
+    outside = for {_, %{cap: cap, external: who}} when who != false <- s.sessions, do: cap
+
+    over =
+      for {_, cap} <- d.users, cap in outside, reduce: d.over do
+        over ->
+          case base(s, :space, cap) do
+            {:ok, %{over: true}} -> Map.put_new(over, cap, s.now.() + @last_edits)
+            {:ok, %{over: false}} -> Map.delete(over, cap)
+            _ -> over
+          end
+      end
+
+    %{d | over: over}
+  end
+
+  # Whoever has changed nothing since the last save is no author of this one. The journal of
+  # the clients and what they have stored depend on that.
+  defp silent(d, %{peer: other}, work) do
+    {ident, _} = Enum.find(d.users, fn {_, cap} -> cap == other end)
+    if account(ident) in work, do: %{}, else: %{silent: true}
+  end
+
+  defp silent(_, _, _), do: %{}
 
   defp accepted(s, e, change) do
     d = Map.merge(s.rooms[e.key], change)
@@ -1683,7 +2191,7 @@ defmodule PerimetrCloud.Office.Room do
           {result, s}
 
         result == :ok and d.position == e.position ->
-          d = landed(d, e.position)
+          d = spacious(s, landed(d, e.position))
           d = if nonce && match?(%{nonce: ^nonce}, d.auto), do: stored(d, d.auto.through), else: d
           checkpoint(put(s, e.key, d), d, e)
 
@@ -1700,6 +2208,7 @@ defmodule PerimetrCloud.Office.Room do
     s =
       cond do
         d == nil -> s
+        d.closed and result == :ok and e.status == 2 -> parted(s, e.key)
         d.closed -> close(s, e.key)
         d.stopped -> put(s, e.key, %{d | closed: true})
         true -> s
@@ -1734,6 +2243,64 @@ defmodule PerimetrCloud.Office.Room do
 
   ## Unconfirmed exports
 
+  # An export of a room whose author has lost the right. The one who still has it gets a copy
+  # beside the file, which itself stays as it is. If that fails now, it is made like after a
+  # restart, when they open the file again.
+  defp outlive(s, e) do
+    case s.quarantine[e.key] do
+      nil ->
+        {:error, s}
+
+      # What the file has already needs no record, which would wait for somebody for nothing.
+      %{heir: nil} = q ->
+        if same?(q, e), do: {:ok, s}, else: {:error, retain(s, q, e)}
+
+      q ->
+        {result, spare} = bequeath(s, q, %{e | user: successor(q, e.user)})
+        s = put_in(s.quarantine[e.key].spare, spare)
+
+        # The engine has ended the document.
+        if e.status == 2,
+          do: {result, release(put_in(s.quarantine[e.key].heir, nil), [q.heir])},
+          else: {result, s}
+    end
+  end
+
+  defp bequeath(s, q, e) do
+    with false <- same?(q, e),
+         true <- q.until > s.now.() and List.keymember?(q.users, e.user, 0),
+         {:ok, path} <- write(s, q, e, nil) do
+      result = beside(s, q, path)
+
+      # Every export is the whole document. While there is no room for one more copy only the
+      # last one waits, or each save would leave another file on the server.
+      if q.spare not in [nil, path] and (result == :ok or elem(result, 1) in @no_place),
+        do: Pending.delete(q.spare)
+
+      case result do
+        :ok -> {:ok, nil}
+        {:error, reason} when reason in @no_place -> {:error, path}
+        _ -> {:error, q.spare}
+      end
+    else
+      true -> {:ok, q.spare}
+      _ -> {:error, q.spare}
+    end
+  end
+
+  # The copy of a record that names only the heir.
+  defp beside(s, q, path) do
+    with {:ok, %{"submitter" => who} = meta, raw} <- Pending.read(s.state, path),
+         {:ok, _} <- replay(s, q, meta, raw, %{who => q.heir}, who, []) do
+      Pending.delete(path)
+      Logger.notice("Docs: work of the remaining author saved separately")
+      :ok
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :failed}
+    end
+  end
+
   # Only stored, never published. The engine gets no receipt for it.
   defp retain(s, holder, e) do
     u = holder.uncertain
@@ -1749,9 +2316,14 @@ defmodule PerimetrCloud.Office.Room do
       true ->
         {result, change} =
           case write(s, holder, e, nil) do
-            {:ok, path} -> {:kept, &%{&1 | held: Enum.uniq([path | &1.held]), retained: true}}
-            {:error, :full} -> {:full, &%{&1 | storage_full: true}}
-            _ -> {:refused, & &1}
+            {:ok, path} ->
+              {:kept, &%{noted(&1, path) | held: Enum.uniq([path | &1.held]), retained: true}}
+
+            {:error, :full} ->
+              {:full, &%{&1 | storage_full: true}}
+
+            _ ->
+              {:refused, & &1}
           end
 
         Logger.warning("Docs: export not published, private record: #{result}")
@@ -1765,13 +2337,16 @@ defmodule PerimetrCloud.Office.Room do
     case write(s, d, e, upload) do
       {:ok, path} ->
         sent = if upload, do: {path, upload}, else: d.not_sent
-        {:ok, put(s, e.key, %{d | escrow: path, storage_full: false, not_sent: sent})}
+        d = %{noted(d, path) | escrow: path, storage_full: false, not_sent: sent}
+        {:ok, put(s, e.key, d)}
 
       {:error, reason} ->
         if reason == :full, do: Logger.error("Docs: private recovery storage full")
         {:error, :storage, put(s, e.key, %{d | storage_full: d.storage_full or reason == :full})}
     end
   end
+
+  defp noted(d, path), do: %{d | records: Map.put(d.records, path, unconfirmed(d))}
 
   defp write(s, d, e, upload) do
     export = %{
@@ -1781,11 +2356,14 @@ defmodule PerimetrCloud.Office.Room do
       version: d.v,
       ext: d.ext,
       upload: upload,
-      name: d.name
+      name: d.name,
+      clients: clients(d)
     }
 
     Pending.write(s.state, export, e.data, e.parts, d.not_sent)
   end
+
+  defp clients(d), do: for({ident, _} <- d.users, c = d.clients[ident], uniq: true, do: c)
 
   # The document changed outside the editor. A mixed or uncertain export never
   # goes through a surviving grant.
@@ -1805,25 +2383,61 @@ defmodule PerimetrCloud.Office.Room do
   defp save_copy(s, e) do
     d = s.rooms[e.key]
 
-    if same?(d, e) do
-      {:ok, accepted(s, e, %{})}
-    else
-      s = put(s, e.key, %{d | recovering: true})
-      # A late finish of the uncertain upload is refused once the copy exists.
-      named = d.receipt && d.uncertain && d.uncertain.parts == e.parts
+    if same?(d, e), do: {:ok, accepted(s, e, %{})}, else: make_copy(s, e)
+  end
 
-      with {:ok, peer} <- peer(d, e.cap),
-           args = Map.merge(%{expected: d.v, total: byte_size(e.data)}, peer),
-           request = %{request_id: Package.request_id(e.parts)},
-           request = if(named, do: Map.put(request, :original_upload, d.receipt), else: request),
-           {:ok, result} <- base(s, :recovery_begin, e.cap, Map.merge(args, request)),
-           {:ok, id} <- copy(s, d, e.cap, result, e.data, args, peer) do
-        Logger.notice("Docs: conflict copy saved separately")
-        {:ok, accepted(s, e, %{copy: id})}
-      else
-        _ -> {:error, :failed, s}
-      end
+  defp make_copy(s, e) do
+    d = s.rooms[e.key]
+    s = put(s, e.key, %{d | recovering: true})
+    # A late finish of the uncertain upload is refused once the copy exists.
+    named = d.receipt && d.uncertain && d.uncertain.parts == e.parts
+
+    with {:ok, peer} <- peer(d, e.cap),
+         args = Map.merge(%{expected: d.v, total: byte_size(e.data)}, peer),
+         request = %{request_id: Package.request_id(e.parts)},
+         request = if(named, do: Map.put(request, :original_upload, d.receipt), else: request),
+         {:ok, result} <- base(s, :recovery_begin, e.cap, Map.merge(args, request)),
+         silent = silent(d, peer, unconfirmed(d)),
+         {:ok, id} <- copy(s, d, e.cap, result, e.data, args, peer, silent) do
+      Logger.notice("Docs: conflict copy saved separately")
+      s = accepted(s, e, %{copy: id})
+      {:ok, s |> spared(e.key, nil) |> placed(e.key)}
+    else
+      {:error, reason} when reason in @no_place -> put_aside(s, e, reason)
+      _ -> {:error, :failed, s}
     end
+  end
+
+  # The Drive has no place for a copy of this person now. The record that every export has
+  # before it is published stays instead of the one before of the same document, and the
+  # document goes on. So it is on the disk whatever happens to the page, the connection or
+  # this service. The work of earlier documents waits beside it, see `wait/4`.
+  defp put_aside(s, %{key: key} = e, reason) do
+    d = s.rooms[key]
+
+    cond do
+      # It is there already and was only tried again.
+      d.escrow == nil ->
+        {:error, reason, s}
+
+      Pending.roomy?(s.state, clients(d)) ->
+        Logger.warning("Docs: no place for a copy, the last work waits on the server")
+        s = spared(s, key, d.escrow)
+        change = %{escrow: nil, short: reason, place_at: s.now.() + @place}
+        {:ok, accepted(s, e, change)}
+
+      true ->
+        Logger.error("Docs: no place for a copy and none for a record")
+        s = clear(s, key)
+        {:error, reason, put(s, key, %{s.rooms[key] | storage_full: true})}
+    end
+  end
+
+  # The newer work holds all of the older one.
+  defp spared(s, key, path) do
+    d = s.rooms[key]
+    if d.spare not in [nil, path], do: Pending.delete(d.spare)
+    put(s, key, %{d | spare: path, records: Map.delete(d.records, d.spare)})
   end
 
   defp reconcile(s, key), do: if(s.rooms[key].uncertain, do: resolve(s, key), else: {:ok, s})
@@ -1845,12 +2459,27 @@ defmodule PerimetrCloud.Office.Room do
           _ -> {:error, :failed, s}
         end
 
+      {:error, :denied} ->
+        orphaned(s, key)
+
       {:error, reason} ->
         {:error, reason, s}
 
       _ ->
         {:error, :failed, s}
     end
+  end
+
+  # Whose upload it was has lost the right, and nobody else may ask about it. The grant of
+  # the other author has moved on with the file if it was published.
+  defp orphaned(s, key) do
+    d = s.rooms[key]
+    next = d.uncertain.v + 1
+    others = for {_, cap} <- d.users, cap != d.uncertain.cap, do: base(s, :check, cap)
+
+    if match?([{:ok, %{version: ^next}}], others),
+      do: {:ok, resolved(s, key)},
+      else: with({:ok, s} <- check_room(s, key), do: {:error, :denied, s})
   end
 
   defp again(s, key, raw) do
@@ -1908,6 +2537,7 @@ defmodule PerimetrCloud.Office.Room do
         backoff: 2,
         escrow: nil,
         held: held,
+        records: Map.delete(d.records, d.escrow),
         retained: d.retained and held != []
     })
   end
@@ -1918,6 +2548,7 @@ defmodule PerimetrCloud.Office.Room do
     case s.base.(op, cap, fields) do
       {:ok, _} = ok -> ok
       {:error, :conflict} -> {:error, :conflict}
+      {:error, :too_many_copies} -> {:error, :copies}
       {:error, reason} when reason in [:forbidden, :not_found, :unauthorized] -> {:error, :denied}
       _ -> {:error, :failed}
     end
@@ -1936,5 +2567,6 @@ defmodule PerimetrCloud.Office.Room do
     with %{} = row <- s.sessions[sid], %{} = d <- s.rooms[row.key], do: {row, d}
   end
 
-  defp count(kind), do: Registry.count_select(@registry, [{{{kind, :_}, :_, :_}, [], [true]}])
+  defp count(kind, name \\ :_),
+    do: Registry.count_select(@registry, [{{{kind, name}, :_, :_}, [], [true]}])
 end

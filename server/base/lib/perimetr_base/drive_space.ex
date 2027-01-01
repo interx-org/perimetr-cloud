@@ -4,12 +4,16 @@ defmodule PerimetrBase.DriveSpace do
   # disk: when its log cannot grow it stops, and starts only after space was freed.
   # Unconfirmed edits of documents are kept outside the database and need up to
   # half of this reserve, see PerimetrCloud.Office.Pending.
+  #
+  # Uploads that nobody finishes are deleted when somebody begins another one. Nobody may do
+  # that for days, so this happens from time to time as well.
   use GenServer
   require Logger
 
   @reserve 512 * 1_048_576
   # A new measurement at most once in this time, in milliseconds.
   @fresh 1_000
+  @clean 600_000
 
   def start_link(dir), do: GenServer.start_link(__MODULE__, dir, name: __MODULE__)
 
@@ -29,7 +33,14 @@ defmodule PerimetrBase.DriveSpace do
   @impl true
   def init(dir) do
     db = Path.join(Path.dirname(dir), "db")
+    Process.send_after(self(), :clean, @clean)
     {:ok, %{dir: if(File.dir?(db), do: db, else: dir), at: nil, free: nil, low: false}}
+  end
+
+  @doc "Deletes the uploads that have expired."
+  def clean do
+    if PerimetrBase.Gate.drive?(), do: PerimetrDrive.clean(PerimetrBase.Drive.handle())
+    :ok
   end
 
   @impl true
@@ -44,7 +55,26 @@ defmodule PerimetrBase.DriveSpace do
     {:reply, s.free, s}
   end
 
+  # It may take a while, and others ask for the space meanwhile. Whatever goes wrong is tried
+  # again the next time.
   @impl true
+  def handle_info(:clean, s) do
+    spawn_monitor(fn ->
+      try do
+        clean()
+      catch
+        kind, _ -> Logger.warning("Drive: unfinished uploads were not deleted: #{kind}")
+      end
+    end)
+
+    {:noreply, s}
+  end
+
+  def handle_info({:DOWN, _, _, _, _}, s) do
+    Process.send_after(self(), :clean, @clean)
+    {:noreply, s}
+  end
+
   def handle_info(_, s), do: {:noreply, s}
 
   defp tell(s) do

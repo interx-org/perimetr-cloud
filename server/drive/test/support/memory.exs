@@ -1,5 +1,6 @@
 defmodule DriveQA.Memory do
   @moduledoc false
+  alias DriveQA.Model
   alias PerimetrDrive.Input
 
   # Test-only reference store. Run the entire transaction on the Agent so
@@ -10,6 +11,8 @@ defmodule DriveQA.Memory do
         %{
           nodes: %{},
           grants: %{},
+          rights: %{},
+          copies: %{},
           data: %{},
           owners: %{},
           locks: %{},
@@ -54,7 +57,34 @@ defmodule DriveQA.Memory do
     :ok
   end
 
-  def node(_, p, id) do
+  # People from outside: the plain rules of the model.
+  defp model(p) do
+    w = p.workspace_id
+    live = for {{^w, id}, n} <- db().nodes, do: {id, n, false}
+    bin = for {{^w, id}, {_, n}} <- db().trash, do: {id, n, true}
+
+    nodes =
+      for {id, n, bin} <- live ++ bin, into: %{} do
+        {id, %{parent: n.parent_id, owner: db().owners[{w, id}], bin: bin}}
+      end
+
+    rights = for {{^w, account, id}, level} <- db().rights, into: %{}, do: {{account, id}, level}
+    %Model{nodes: nodes, rights: rights, hosts: MapSet.new(p.hosts)}
+  end
+
+  def hosts(_, p) do
+    for {{w, a, id}, _} <- db().rights, w == p.workspace_id, a == p.account_id, uniq: true do
+      {_, node} = anywhere(w, id)
+      db().owners[{w, node.root_id}]
+    end
+  end
+
+  def node(_, %{external: true} = p, id) do
+    if level = Model.level(model(p), p.account_id, id),
+      do: {%{db().nodes[{p.workspace_id, id}] | link: nil}, level}
+  end
+
+  def node(_, %{external: false} = p, id) do
     w = p.workspace_id
 
     with node when not is_nil(node) <- db().nodes[{w, id}],
@@ -66,6 +96,23 @@ defmodule DriveQA.Memory do
            ) do
       {node, access}
     end
+  end
+
+  def page(repo, %{external: true} = p, scope, cursor) do
+    model = model(p)
+
+    ids =
+      case scope do
+        {:children, id} ->
+          Model.children(model, p.account_id, id)
+
+        {:search, _} ->
+          for id <- Model.open(model, p.account_id),
+              matches?(repo, p, db().nodes[{p.workspace_id, id}], scope),
+              do: id
+      end
+
+    for(id <- Enum.sort(ids), id > cursor, do: elem(node(repo, p, id), 0)) |> Enum.take(50)
   end
 
   def page(repo, p, scope, cursor) do
@@ -80,9 +127,60 @@ defmodule DriveQA.Memory do
     |> Enum.take(50)
   end
 
+  def children(repo, %{external: true} = p, folder, _) do
+    for id <- Model.children(model(p), p.account_id, folder), do: node(repo, p, id)
+  end
+
+  def children(repo, p, folder, _) do
+    for {{w, id}, %{parent_id: ^folder}} <- db().nodes,
+        w == p.workspace_id,
+        {_, _} = seen <- [node(repo, p, id)],
+        do: seen
+  end
+
+  def dated(repo, p, node, except, limit) do
+    down = fn down, n ->
+      [n | for({c, _} <- children(repo, p, n.id, nil), found <- down.(down, c), do: found)]
+    end
+
+    stamp = ~r/_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d(_\d+)?(\.[^.]*)?\z/
+
+    all =
+      for n <- down.(down, node),
+          n.version != nil and n.name =~ stamp,
+          name = String.replace(n.name, stamp, ""),
+          not Enum.any?(except, &String.ends_with?(name, "_" <> &1)),
+          do: Map.take(n, [:id, :name])
+
+    all |> Enum.sort_by(&Input.key(&1.name)) |> Enum.take(limit)
+  end
+
   def count(_, p, folder, limit) do
-    entries = for {{w, _}, %{parent_id: ^folder}} <- db().nodes, w == p.workspace_id, do: 1
+    entries =
+      for {{w, id}, %{parent_id: ^folder}} <- db().nodes,
+          w == p.workspace_id,
+          not match?({_, _, ^folder}, db().copies[{w, id}]),
+          do: 1
+
     min(length(entries), limit)
+  end
+
+  def hidden?(_, p, %{id: id, parent_id: folder}),
+    do: folder != nil and match?({_, _, ^folder}, db().copies[{p.workspace_id, id}])
+
+  def kept(_, p, file, limit) do
+    kept =
+      for {{w, id}, {beside, account, _}} <- db().copies,
+          file in [nil, beside],
+          w == p.workspace_id and account == p.account_id and is_map_key(db().nodes, {w, id}),
+          do: 1
+
+    min(length(kept), limit)
+  end
+
+  def keep(_, p, file, copy, folder) do
+    state = db()
+    save(put_in(state.copies[{p.workspace_id, copy.id}], {file, p.account_id, folder}))
   end
 
   defp matches?(_, _, n, {:children, id}), do: n.parent_id == id
@@ -137,6 +235,70 @@ defmodule DriveQA.Memory do
       :revoke -> save(%{state | grants: Map.delete(state.grants, key)})
       {:grant, role} -> save(put_in(state.grants[key], role))
     end
+  end
+
+  def given?(_, p, node, account), do: is_map_key(db().rights, {p.workspace_id, account, node.id})
+
+  def put(_, p, node, account, action) do
+    state = db()
+    key = {p.workspace_id, account, node.id}
+
+    case action do
+      :revoke -> save(%{state | rights: Map.delete(state.rights, key)})
+      {:grant, role} -> save(put_in(state.rights[key], role))
+    end
+  end
+
+  def inside(repo, p, root), do: given(repo, p, fn _, n -> n.root_id == root end)
+
+  def openings(repo, p, account) do
+    given(repo, p, fn who, n ->
+      who == account and db().owners[{p.workspace_id, n.root_id}] == p.account_id
+    end)
+  end
+
+  defp given(repo, p, wanted) do
+    for {{w, account, id}, level} <- db().rights, w == p.workspace_id do
+      {batch, node} = anywhere(w, id)
+
+      if wanted.(account, node) do
+        line =
+          Enum.reverse([node | repo |> above(p, node) |> Enum.map(&elem(anywhere(w, &1.id), 1))])
+
+        Map.merge(Map.delete(node, :link), %{
+          account_id: account,
+          level: level,
+          batch: batch,
+          line: Enum.map(line, & &1.id),
+          path: Enum.map(line, & &1.name)
+        })
+      end
+    end
+    |> Enum.reject(&is_nil/1)
+    |> Enum.sort_by(&{&1.path, &1.id, &1.account_id})
+  end
+
+  # Also in the bin, with the node that was thrown away.
+  defp anywhere(w, id), do: db().trash[{w, id}] || {nil, db().nodes[{w, id}]}
+
+  def binned(_, p, id) do
+    with {batch, n} <- db().trash[{p.workspace_id, id}],
+         true <- db().owners[{p.workspace_id, n.root_id}] == p.account_id,
+         do: Map.merge(n, %{batch: batch, link: nil}),
+         else: (_ -> nil)
+  end
+
+  def above(_, _, %{parent_id: nil}), do: []
+
+  def above(repo, p, %{parent_id: id}) do
+    {_, n} = anywhere(p.workspace_id, id)
+    [Map.take(n, [:id, :root_id, :parent_id, :name]) | above(repo, p, n)]
+  end
+
+  def taken?(_, p, id, name) do
+    Enum.any?(db().nodes, fn {{w, _}, n} ->
+      w == p.workspace_id and n.parent_id == id and key(n.name) == key(name)
+    end)
   end
 
   def child(repo, p, id, name) do
@@ -274,6 +436,12 @@ defmodule DriveQA.Memory do
       | uploads: Map.reject(s.uploads, fn {{_, _, id}, _} -> id in expired end),
         chunks: Map.reject(s.chunks, fn {{_, id, _}, _} -> id in expired end)
     })
+  end
+
+  def unfinished(_, p, scope, anchor) do
+    for {{w, a, _}, %{scope: ^scope, anchor: ^anchor} = u} <- db().uploads,
+        w == p.workspace_id and a == p.account_id,
+        do: u
   end
 
   def start_upload(_, p, u) do

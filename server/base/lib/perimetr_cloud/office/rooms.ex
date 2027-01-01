@@ -14,11 +14,14 @@ defmodule PerimetrCloud.Office.Rooms do
 
   ## For the browser
 
-  @doc "Opens a document: `{:ok, session, config}`, or why not."
-  def start(cap) do
+  @doc """
+  Opens a document: `{:ok, session, config}`, or why not. The grant of an employee is worth
+  nothing at the address for people outside, and theirs nothing at that of the office.
+  """
+  def start(cap, outside) do
     # The Drive knows the file of a grant. The room asks again before it opens.
     with false <- draining?(),
-         {:ok, %{id: file}} <- Office.drive().(:info, cap, %{}) do
+         {:ok, %{id: file, external: ^outside}} <- Office.drive().(:info, cap, %{}) do
       open(file, cap, 3)
     else
       _ -> {:error, :unavailable}
@@ -37,6 +40,7 @@ defmodule PerimetrCloud.Office.Rooms do
       text = fn key, values ->
         lang = info[:lang] || "ru"
         key = if String.contains?(key, "."), do: key, else: "docs.old_" <> key
+        key = I18n.key(key, info.external)
         Locale.with_locale({lang, lang}, fn -> I18n.t(key, values) end)
       end
 
@@ -44,7 +48,7 @@ defmodule PerimetrCloud.Office.Rooms do
         {:ok, new} ->
           name = %{"name" => new.name}
 
-          with {:ok, session, config} <- follow(drive, cap, 10) do
+          with {:ok, session, config} <- follow(drive, cap, info.external, 10) do
             farewell(sid)
             note = text.(if(new.made, do: "made", else: "opened"), name)
             {:ok, session, Map.put_new(config, :note, note)}
@@ -80,11 +84,32 @@ defmodule PerimetrCloud.Office.Rooms do
   end
 
   # A second person waits until the editor of the first one is connected.
-  defp follow(drive, cap, tries) do
+  defp follow(drive, cap, outside, tries) do
     with {:ok, %{cap: next}} <- drive.(:follow, cap, %{}),
-         {:error, :unavailable} when tries > 1 <- start(next) do
+         {:error, :unavailable} when tries > 1 <- start(next, outside) do
       Process.sleep(2_000)
-      follow(drive, cap, tries - 1)
+      follow(drive, cap, outside, tries - 1)
+    end
+  end
+
+  @doc """
+  The person outside whose session this is as `{client, person}`, for `Places`, and `nil` for
+  any other. Asks for no rights.
+  """
+  def outsider(sid) do
+    case Registry.lookup(@registry, {:session, sid}) do
+      [{_, person}] -> person
+      [] -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
+  @doc "The records of `Pending` that open documents of this file still work with."
+  def held(file) do
+    case ask({:file, file}, :held) do
+      held when is_list(held) -> held
+      _ -> []
     end
   end
 
@@ -93,8 +118,32 @@ defmodule PerimetrCloud.Office.Rooms do
   def farewell(sid), do: ask({:session, sid}, {:farewell, sid})
   def notice(sid), do: page(ask({:session, sid}, {:notice, sid}))
   def save_now(sid), do: page(ask({:session, sid}, {:save_now, sid}))
+
+  def labels(sid),
+    do:
+      with(
+        labels when is_map(labels) <- ask({:session, sid}, {:labels, sid}),
+        do: labels,
+        else: (_ -> nil)
+      )
+
   def socket(key), do: ask({:room, key}, {:socket, key, self()})
   def polled(key), do: ask({:room, key}, {:polled, key})
+
+  @doc """
+  Somebody outside may see less now, or more. Every open connection asks for its right at
+  once instead of with the next message, and a document that is open with real names ends if
+  they could see it. Call it inside the transaction: all of them wait for its end.
+  """
+  def recheck do
+    pids = Registry.select(@registry, [{{{:relay, :"$1"}, :_, :_}, [], [:"$1"]}])
+    for pid <- pids, do: send(pid, :check)
+    for pid <- files(), do: send(pid, :shared)
+    :ok
+  rescue
+    # Without the editor.
+    ArgumentError -> :ok
+  end
 
   ## For the engine
 

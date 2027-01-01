@@ -285,5 +285,10 @@ defmodule PerimetrCloud.ScriptMacTest do
 
     assert String.trim(File.read!(Path.join(ctx.top, "locked-file"))) ==
              Path.join(ctx.home, ".lock")
+
+    # A new address stops the service, so it must not cut a copy or an update.
+    {text, 0} = System.cmd(shell(), [wrapper, "address", "192.168.1.10"], options(ctx))
+    assert text =~ "Waiting for another operation"
+    assert text =~ "[locked:address 192.168.1.10][env:]"
   end
 end

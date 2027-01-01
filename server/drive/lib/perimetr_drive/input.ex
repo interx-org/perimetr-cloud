@@ -61,6 +61,14 @@ defmodule PerimetrDrive.Input do
   def query?(s), do: text?(s) and String.trim(s) != ""
   def key(s), do: s |> String.normalize(:nfc) |> String.downcase() |> String.normalize(:nfc)
 
+  @doc "A key for the order in which people expect names: 2 before 10, and ё beside е."
+  def order(name) do
+    parts = Regex.split(~r/[0-9]+/, String.replace(key(name), "ё", "е"), include_captures: true)
+
+    for part <- parts,
+        do: if(part =~ ~r/\A[0-9]+\z/, do: {0, String.to_integer(part)}, else: {1, part})
+  end
+
   def bytes(b) when is_binary(b) and byte_size(b) <= 1_048_576, do: :ok
   def bytes(b) when is_binary(b), do: {:error, :too_large}
   def bytes(_), do: {:error, :invalid_input}

@@ -20,6 +20,7 @@ defmodule PerimetrCloud.InstallTest do
     def usable?(address), do: address not in ["172.17.0.1", "10.9.9.9"]
     def suggest, do: get(:suggest)
     def network_of("192.168.50." <> _), do: "192.168.48.0/22"
+    def network_of("10.20.30." <> _), do: "10.20.30.0/24"
     def network_of(_), do: nil
 
     def free_port!(_, port),
@@ -374,6 +375,78 @@ defmodule PerimetrCloud.InstallTest do
 
       assert_raise Refused, fn -> Install.adopt!(state, @new, []) end
       assert Jason.decode!(File.read!(path))["revision"] == @old
+    end
+  end
+
+  describe "changing the server address" do
+    test "reissues the server certificate under the same CA without touching accounts or setup",
+         ctx do
+      installed(ctx, @new)
+      state = Path.join(ctx.home, "state")
+      PerimetrCloud.TLS.create!(state, "192.168.50.4")
+      ca_before = File.read!(Path.join(state, "ca.crt"))
+      fp_before = PerimetrCloud.TLS.fingerprint(state)
+
+      # Active installation: setup.code was already consumed and custom VPN network added.
+      refute File.exists?(Path.join(state, "data/setup.code"))
+      cfg = %{Install.load!(ctx.home) | "clients" => "192.168.50.0/24,10.66.0.0/24"}
+      Install.save!(cfg)
+      Host.set(:log, [])
+
+      Install.readdress!(Install.load!(ctx.home), ip: "192.168.50.9")
+
+      assert File.read!(Path.join(state, "ca.crt")) == ca_before
+      assert PerimetrCloud.TLS.fingerprint(state) == fp_before
+      refute PerimetrCloud.TLS.renew!(state, "192.168.50.9")
+      refute File.exists?(Path.join(state, "data/setup.code"))
+
+      meta = Jason.decode!(File.read!(Path.join(state, "installation.json")))
+      assert meta["host"] == "192.168.50.9"
+      assert meta["clients"] == "192.168.50.0/24,10.66.0.0/24"
+
+      loaded = Install.load!(ctx.home)
+      assert loaded["ip"] == "192.168.50.9"
+      assert loaded["clients"] == "192.168.50.0/24,10.66.0.0/24"
+
+      profile = Jason.decode!(File.read!(Path.join(ctx.home, "connect.json")))
+      assert profile["ip"] == "192.168.50.9"
+      assert profile["host"] == "192.168.50.9"
+      assert profile["ca"] == ca_before
+
+      assert ["stop", "perimetr-cloud.service"] in Host.get(:log)
+      assert ["start", "perimetr-cloud.service"] in Host.get(:log)
+
+      # Switching to another subnet updates clients automatically from the network card.
+      Install.readdress!(Install.load!(ctx.home), ip: "10.20.30.5")
+      assert Install.load!(ctx.home)["clients"] == "10.20.30.0/24"
+    end
+
+    test "refuses an unusable address before stopping and rolls back if start fails", ctx do
+      installed(ctx, @new)
+      state = Path.join(ctx.home, "state")
+      PerimetrCloud.TLS.create!(state, "192.168.50.4")
+      Host.set(:log, [])
+
+      assert_raise Refused, ~r/172\.17\.0\.1/, fn ->
+        Install.readdress!(Install.load!(ctx.home), ip: "172.17.0.1")
+      end
+
+      assert Host.get(:log) == []
+      assert Install.load!(ctx.home)["ip"] == "192.168.50.4"
+
+      # If the service does not start on the new address, settings and cert roll back.
+      Host.set(:healthy, [])
+
+      assert_raise Refused, fn ->
+        Install.readdress!(Install.load!(ctx.home), ip: "192.168.50.9")
+      end
+
+      assert Install.load!(ctx.home)["ip"] == "192.168.50.4"
+
+      assert Jason.decode!(File.read!(Path.join(state, "installation.json")))["host"] ==
+               "192.168.50.4"
+
+      refute PerimetrCloud.TLS.renew!(state, "192.168.50.4")
     end
   end
 

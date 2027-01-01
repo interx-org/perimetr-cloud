@@ -24,15 +24,20 @@
     for (let i = text.indexOf('\n', from); i >= 0 && i < to; i = text.indexOf('\n', i + 1)) n++;
     return n;
   };
+  // How much two texts have in common at the start and at the end.
+  function same(a, b) {
+    const least = Math.min(a.length, b.length);
+    let start = 0, tail = 0;
+    while (start < least && a.charCodeAt(start) === b.charCodeAt(start)) start++;
+    while (tail < least - start && a.charCodeAt(a.length - 1 - tail) === b.charCodeAt(b.length - 1 - tail)) tail++;
+    return [start, tail];
+  }
   // Only line ends inside of the changed part are new. They are like their neighbour.
   function follow() {
     const next = area.value;
     if (next === origin) ends = originEnds;
     else {
-      const least = Math.min(last.length, next.length);
-      let start = 0, tail = 0;
-      while (start < least && last.charCodeAt(start) === next.charCodeAt(start)) start++;
-      while (tail < least - start && last.charCodeAt(last.length - 1 - tail) === next.charCodeAt(next.length - 1 - tail)) tail++;
+      const [start, tail] = same(last, next);
       const before = count(last, 0, start), gone = count(last, start, last.length - tail);
       const added = count(next, start, next.length - tail), end = ends[before - 1] || ends[before] || common;
       if (gone || added) ends = ends.slice(0, before).concat(Array(added).fill(end), ends.slice(before + gone));
@@ -88,11 +93,11 @@
   }
   async function send(leaving) {
     clearTimeout(timer);
-    const mine = edits, body = new TextEncoder().encode(text());
+    const mine = edits, sent = last, body = new TextEncoder().encode(text());
     if (!failures) tell('saving');
     let answer, status = 0;
     try {
-      const response = await fetch('/drive/content', {
+      const response = await fetch(root.dataset.content, {
         method: 'POST', credentials: 'same-origin', redirect: 'error', body, keepalive: leaving && body.length <= SMALL,
         headers: {'Content-Type': 'application/octet-stream', 'X-CSRF-Token': csrf, 'File-Id': id, 'File-Version': version, 'File-Page': page}
       });
@@ -105,6 +110,7 @@
       first = stored = performance.now();
       version = String(answer.version);
       if (answer.copy) move(answer);
+      if (answer.kept) return keep(sent);
       tell(dirty() ? 'unsaved' : 'saved');
       return;
     }
@@ -113,16 +119,29 @@
     retry = performance.now() + Math.min(30000, 2500 * 2 ** failures);
     tell('unsaved', [answer.error, lost ? root.dataset.lost : status ? '' : root.dataset.offline].filter(Boolean).join(' '));
   }
+  // The text lies in a copy that this person does not see, and the file has another one now.
+  // What was typed since it was sent is only here: it is marked, and the page asks.
+  function keep(sent) {
+    lost = area.readOnly = true;
+    if (last === sent) saved = edits;
+    note = dirty() ? root.dataset.rest : root.dataset.kept;
+    tell(dirty() ? 'unsaved' : 'saved');
+    if (!dirty()) return;
+    const [start, tail] = same(sent, last);
+    area.focus();
+    area.setSelectionRange(start, last.length - tail);
+  }
   // The person goes on in the copy that now holds their text.
   function move(copy) {
     id = copy.copy;
     note = root.dataset.copied.replace('%{name}', () => copy.name);
     document.getElementById('file-name').textContent = copy.name;
-    document.getElementById('file-history').href = '/drive/history?id=' + id;
-    document.getElementById('file-download').href = '/drive/download?id=' + id;
+    const {open, download, history: versions} = root.dataset, link = document.getElementById('file-history');
+    if (link) link.href = versions + id;
+    document.getElementById('file-download').href = download + id;
     const back = document.querySelector('#language-form [name=return_to]');
-    if (back) back.value = '/drive/open?id=' + id;
-    history.replaceState(history.state, '', '/drive/open?id=' + id);
+    if (back) back.value = open + id;
+    history.replaceState(history.state, '', open + id);
   }
   async function flush(limit) {
     const end = performance.now() + limit;

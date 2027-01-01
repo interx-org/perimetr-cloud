@@ -255,6 +255,23 @@ begin
   RaiseException('Не заменены файлы службы');
 end;
 
+procedure RequestAddress;
+var
+  Text: String;
+begin
+  if not Kept then exit;
+  if (ExpandConstant('{param:IP}') = '') and (ExpandConstant('{param:CLIENTS}') = '') then exit;
+  WriteClosed(Data + '\service', 'address-failed.txt', '');
+  Text := '{';
+  if ExpandConstant('{param:IP}') <> '' then Text := Text + '"ip":"' + ExpandConstant('{param:IP}') + '"';
+  if ExpandConstant('{param:CLIENTS}') <> '' then
+  begin
+    if Length(Text) > 1 then Text := Text + ',';
+    Text := Text + '"clients":"' + ExpandConstant('{param:CLIENTS}') + '"';
+  end;
+  WriteClosed(Data + '\service', 'address.json', Text + '}');
+end;
+
 procedure Request(const From, Target, More: String);
 begin
   WriteClosed(Data + '\service', 'update.json', '{"from":"' + From + '","to":"' + Target + '"' + More + '}');
@@ -295,6 +312,11 @@ begin
     if Copying then
     begin
       Reason := Trim(ReadClosed(Data + '\service', 'update-failed.txt'));
+      if Reason <> '' then RaiseException(Reason);
+    end;
+    if Kept and ((ExpandConstant('{param:IP}') <> '') or (ExpandConstant('{param:CLIENTS}') <> '')) then
+    begin
+      Reason := Trim(ReadClosed(Data + '\service', 'address-failed.txt'));
       if Reason <> '' then RaiseException(Reason);
     end;
     if Copying and (ReadClosed(Data + '\service', 'update.json') <> '') and (Run('cmd.exe', '/d /c sc.exe query {#Service} | find "RUNNING"') = 0) then
@@ -375,6 +397,7 @@ begin
     Firewall;
     if Kept then WriteClosed(Data + '\service', 'update-failed.txt', '');
     if Moving then Request(Known, '{#Build}', '');
+    RequestAddress;
     Start;
     WaitForSite(Moving);
     Remember;

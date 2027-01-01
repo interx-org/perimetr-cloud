@@ -7,6 +7,7 @@ config :perimetr_base, :cloud,
   office: PerimetrCloud.Office,
   backup: PerimetrCloud.Backup,
   outside: PerimetrCloud.Outside,
+  text: PerimetrCloud.Office.Text,
   services:
     if(:os.type() == {:unix, :darwin}, do: PerimetrCloud.Launchd, else: PerimetrCloud.Systemd)
 

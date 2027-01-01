@@ -1,6 +1,6 @@
 defmodule PerimetrDrive.Postgres do
   @moduledoc false
-  alias PerimetrDrive.Input
+  alias PerimetrDrive.{Guests, Input}
   # Ecto SQL and its PostgreSQL driver are supplied only by the parent.
   @compile {:no_warn_undefined, Ecto.Adapters.SQL}
 
@@ -45,17 +45,24 @@ defmodule PerimetrDrive.Postgres do
     :ok
   end
 
-  @authorized """
+  # The rule for employees: a whole top folder or nothing of it. The rules for people from
+  # outside are in Guests. Every query for what somebody may see is one of the two, by what
+  # Base says about the person. Without that no clause fits and nothing is found.
+  @columns """
   SELECT n.id, n.root_id, n.parent_id, n.name, n.head, n.link_type, n.link_id,
          CASE WHEN r.owner_id = $2 THEN 'owner' ELSE g.access_level END
+  """
+  @from """
   FROM perimetr_drive.nodes AS n
   JOIN perimetr_drive.nodes AS r
     ON r.workspace_id = n.workspace_id AND r.id = n.root_id AND r.parent_id IS NULL
   LEFT JOIN perimetr_drive.grants AS g
     ON g.workspace_id = n.workspace_id AND g.root_id = n.root_id AND g.account_id = $2
-  WHERE n.workspace_id = $1 AND (r.owner_id = $2 OR g.access_level IN ('read', 'write'))
   """
-  @visible @authorized <> " AND NOT n.removed AND NOT r.removed"
+  @where "WHERE n.workspace_id = $1 AND (r.owner_id = $2 OR g.access_level IN ('read', 'write'))\n"
+  @present " AND NOT n.removed AND NOT r.removed"
+  @authorized @columns <> @from <> @where
+  @visible @authorized <> @present
   @trash @authorized <>
            """
              AND n.removed AND n.removed_by=n.id AND (r.owner_id=$2 OR g.access_level='write')
@@ -65,15 +72,37 @@ defmodule PerimetrDrive.Postgres do
            """
   @ordered " ORDER BY n.id LIMIT 50"
 
+  @doc """
+  A query for everything that the account $2 may open in the workspace $1, for a statement
+  that checks the rights itself. A node is `n`. The statement has `count` parameters of its
+  own, and the additional ones of the answer come after them.
+  """
+  def visible(%{external: false}, columns, join, _),
+    do: {"SELECT #{columns}\n#{@from}#{join}\n#{@where}#{@present}", []}
+
+  def visible(%{external: true, hosts: hosts}, columns, join, count),
+    do: {Guests.open(columns, join, "$#{count + 1}"), [hosts]}
+
   def node(query, p, id) do
-    case query.(@visible <> " AND n.id = $3", [p.workspace_id, p.account_id, id]).rows do
+    case find(query, p, {:node, id}) do
       [row] -> decode(row)
       [] -> nil
     end
   end
 
-  # Every root this account may see, one more than the most that a list shows.
-  def roots(query, p) do
+  defp find(query, %{external: true} = p, place), do: Guests.near(query, p, place)
+
+  defp find(query, %{external: false} = p, {:node, id}),
+    do: query.(@visible <> " AND n.id = $3", [p.workspace_id, p.account_id, id]).rows
+
+  defp find(query, %{external: false} = p, {:child, parent, key}) do
+    sql = @visible <> " AND n.parent_id=$3 AND n.name_key=$4"
+    query.(sql, [p.workspace_id, p.account_id, parent, key]).rows
+  end
+
+  # Every root this account may see, one more than the most that a list shows. For the
+  # computers of employees.
+  def roots(query, %{external: false} = p) do
     query.(
       """
       SELECT n.id,n.name,n.owner_id,floor(extract(epoch FROM n.modified))::bigint
@@ -91,21 +120,52 @@ defmodule PerimetrDrive.Postgres do
   end
 
   def child(query, p, parent, name) do
-    sql = @visible <> " AND n.parent_id=$3 AND n.name_key=$4"
-
-    case query.(sql, [p.workspace_id, p.account_id, parent, Input.key(name)]).rows do
+    case find(query, p, {:child, parent, Input.key(name)}) do
       [row] -> elem(decode(row), 0)
       [] -> nil
     end
   end
 
-  # Entries of a folder, counted up to a limit. Those in the recycle bin do not count.
+  @doc "Whether the folder has this name, also when the person may not see it."
+  def taken?(query, p, folder, name) do
+    query.(
+      """
+      SELECT 1 FROM perimetr_drive.nodes
+      WHERE workspace_id=$1 AND parent_id=$2 AND name_key=$3 AND NOT removed
+      """,
+      [p.workspace_id, folder, Input.key(name)]
+    ).rows != []
+  end
+
+  @doc "The folders above a node, the nearest first, also those that the person may not see."
+  def above(query, p, n) do
+    query.(
+      """
+      WITH RECURSIVE up(id,root_id,parent_id,name,far) AS (
+        SELECT id,root_id,parent_id,name,0 FROM perimetr_drive.nodes
+          WHERE workspace_id=$1 AND id=$2
+        UNION ALL
+        SELECT a.id,a.root_id,a.parent_id,a.name,up.far+1 FROM perimetr_drive.nodes a
+          JOIN up ON a.id=up.parent_id WHERE a.workspace_id=$1
+      )
+      SELECT id,root_id,parent_id,name FROM up WHERE far>0 ORDER BY far
+      """,
+      [p.workspace_id, n.id]
+    ).rows
+    |> Enum.map(fn [id, root, parent, name] ->
+      %{id: id, root_id: root, parent_id: parent, name: name}
+    end)
+  end
+
+  # Entries of a folder, counted up to a limit. Those in the recycle bin do not count, and
+  # neither do the hidden copies of people from outside.
   def count(q, p, folder, limit) do
     %{rows: [[count]]} =
       q.(
         """
-        SELECT count(*) FROM (SELECT 1 FROM perimetr_drive.nodes
-          WHERE workspace_id=$1 AND parent_id=$2 AND NOT removed LIMIT $3) entries
+        SELECT count(*) FROM (SELECT 1 FROM perimetr_drive.nodes n
+          WHERE workspace_id=$1 AND parent_id=$2 AND NOT removed
+            AND NOT #{Guests.hidden()} LIMIT $3) entries
         """,
         [p.workspace_id, folder, limit]
       )
@@ -196,6 +256,25 @@ defmodule PerimetrDrive.Postgres do
       [] -> nil
       [row] -> elem(decode(row), 0)
     end
+  end
+
+  @doc """
+  Anything in the bin of the own top folders, also what went there with its folder, and
+  as its `batch` the node that was thrown away.
+  """
+  def binned(q, p, id) do
+    sql = """
+    SELECT n.id, n.root_id, n.parent_id, n.name, n.head, NULL, NULL, 'owner', n.removed_by
+    FROM perimetr_drive.nodes n
+    JOIN perimetr_drive.nodes r ON r.workspace_id = n.workspace_id AND r.id = n.root_id
+    WHERE n.workspace_id = $1 AND n.id = $2 AND n.removed AND r.owner_id = $3
+    """
+
+    for row <- q.(sql, [p.workspace_id, id, p.account_id]).rows do
+      {batch, row} = List.pop_at(row, 8)
+      row |> decode() |> elem(0) |> Map.put(:batch, batch)
+    end
+    |> List.first()
   end
 
   def undelete(q, p, n) do
@@ -289,7 +368,19 @@ defmodule PerimetrDrive.Postgres do
     :ok
   end
 
-  def page(query, p, scope, cursor) do
+  def page(query, %{external: true} = p, {:children, id}, cursor),
+    do: query |> Guests.near(p, {:children, id, cursor}) |> Enum.map(&elem(decode(&1), 0))
+
+  def page(query, %{external: true} = p, {:search, key}, cursor) do
+    columns = "n.id, n.root_id, n.parent_id, n.name, n.head, NULL, NULL, 'read'"
+    {sql, hosts} = visible(p, columns, "", 4)
+    filter = " AND n.id > $3 AND (strpos(n.name_key, $4) > 0 OR strpos(n.content_key, $4) > 0)"
+
+    query.(sql <> filter <> @ordered, [p.workspace_id, p.account_id, cursor, key | hosts]).rows
+    |> Enum.map(&elem(decode(&1), 0))
+  end
+
+  def page(query, %{external: false} = p, scope, cursor) do
     {filter, params} =
       case scope do
         {:children, nil} ->
@@ -311,12 +402,45 @@ defmodule PerimetrDrive.Postgres do
     |> Enum.map(fn row -> elem(decode(row), 0) end)
   end
 
+  @doc "All entries of a folder that the person sees, each with the level, in no order."
+  def children(query, %{external: true} = p, id, limit),
+    do: query |> Guests.near(p, {:children, id, ""}, limit) |> Enum.map(&decode/1)
+
+  def children(query, %{external: false} = p, id, limit) do
+    sql = @visible <> " AND n.parent_id IS NOT DISTINCT FROM $3 LIMIT #{limit}"
+    for row <- query.(sql, [p.workspace_id, p.account_id, id]).rows, do: decode(row)
+  end
+
+  # As `copy_name/4` of the Drive writes them.
+  @stamp "_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}(_[0-9]+)?([.][^.]*)?$"
+
+  def dated(query, p, node, except, limit) do
+    sql = """
+    WITH RECURSIVE down(id) AS (
+      SELECT id FROM perimetr_drive.nodes WHERE workspace_id = $1 AND id = $2
+      UNION ALL
+      SELECT c.id FROM down JOIN perimetr_drive.nodes c
+        ON c.workspace_id = $1 AND c.parent_id = down.id AND NOT c.removed
+    )
+    SELECT n.id, n.name FROM down JOIN perimetr_drive.nodes n
+      ON n.workspace_id = $1 AND n.id = down.id
+    WHERE n.head IS NOT NULL AND n.name ~ '#{@stamp}'
+      AND NOT EXISTS (SELECT 1 FROM unnest($3::text[]) AS e(author)
+        WHERE right(regexp_replace(n.name, '#{@stamp}', ''), length(author) + 1) = '_' || author)
+    ORDER BY n.name_key, n.id LIMIT $4
+    """
+
+    for [id, name] <- query.(sql, [p.workspace_id, node.id, except, limit]).rows,
+        do: %{id: id, name: name}
+  end
+
   defp decode([id, root, parent, name, head, type, ref, level]) do
     access =
       case level do
         "owner" -> :owner
         "write" -> :write
         "read" -> :read
+        "path" -> :path
       end
 
     {%{
@@ -457,17 +581,49 @@ defmodule PerimetrDrive.Postgres do
     :ok
   end
 
+  @doc "The workspaces in which something has expired."
+  def abandoned(q) do
+    q.(
+      """
+        SELECT DISTINCT workspace_id FROM perimetr_drive.uploads
+        WHERE NOT published AND expires <= clock_timestamp()
+      """,
+      []
+    ).rows
+    |> Enum.map(&hd/1)
+  end
+
   def start_upload(q, p, u) do
     %{num_rows: 1} =
       q.(
         """
-          INSERT INTO perimetr_drive.uploads(workspace_id,id,account_id,scope,target,total,anchor)
-          VALUES ($1,$2,$3,$4,$5,$6,$7)
+          INSERT INTO perimetr_drive.uploads(workspace_id,id,account_id,scope,target,total,anchor,expires)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,clock_timestamp() + $8 * interval '1 hour')
         """,
-        [p.workspace_id, u.id, p.account_id, u.scope, u.target, u.total, u.anchor]
+        [p.workspace_id, u.id, p.account_id, u.scope, u.target, u.total, u.anchor, hours(p, u)]
       )
 
     :ok
+  end
+
+  # How long an upload waits for its next part. What a page sends for people from outside has
+  # no way to go on after a break, and it takes the space of their client.
+  defp hours(%{external: true}, %{scope: nil}), do: 1
+  defp hours(_, _), do: 24
+
+  @doc "What the person has begun for a file, or for new files in a folder, and has not finished."
+  def unfinished(q, p, scope, anchor) do
+    q.(
+      """
+        SELECT id,target,total,received FROM perimetr_drive.uploads
+        WHERE workspace_id=$1 AND account_id=$2 AND scope IS NOT DISTINCT FROM $3::text
+          AND anchor=$4 AND NOT published
+      """,
+      [p.workspace_id, p.account_id, scope, anchor]
+    ).rows
+    |> Enum.map(fn [id, target, total, offset] ->
+      %{id: id, scope: scope, anchor: anchor, target: target, total: total, offset: offset}
+    end)
   end
 
   def staging(q, p, scope, key) do
@@ -517,10 +673,11 @@ defmodule PerimetrDrive.Postgres do
     %{num_rows: 1} =
       q.(
         """
-          UPDATE perimetr_drive.uploads SET received=$4, expires=clock_timestamp()+interval '24 hours'
+          UPDATE perimetr_drive.uploads SET received=$4,
+              expires=clock_timestamp() + $5 * interval '1 hour'
             WHERE workspace_id=$1 AND id=$2 AND received=$3 AND NOT published
         """,
-        [p.workspace_id, u.id, u.offset, u.offset + byte_size(bytes)]
+        [p.workspace_id, u.id, u.offset, u.offset + byte_size(bytes), hours(p, u)]
       )
 
     :ok
@@ -634,6 +791,15 @@ defmodule PerimetrDrive.Postgres do
     :ok
   end
 
+  defdelegate hosts(query, p), to: Guests
+  defdelegate kept(query, p, file, limit), to: Guests
+  defdelegate hidden?(query, p, node), to: Guests
+  defdelegate keep(query, p, file, copy, folder), to: Guests
+  defdelegate given?(query, p, node, account), to: Guests
+  defdelegate put(query, p, node, account, action), to: Guests
+  defdelegate inside(query, p, root), to: Guests
+  defdelegate openings(query, p, account), to: Guests
+
   # Trusted Base lifecycle only. The caller holds its settings row FOR
   # UPDATE, excluding all adapter lookups (FOR SHARE) until commit.
   def attach!(q, org, fresh) do
@@ -657,6 +823,7 @@ defmodule PerimetrDrive.Postgres do
     :ok
   end
 
+  # The rights of people from outside stay. Without an active owner they do not count.
   def revoke_member!(q, w, account) do
     q.(
       """
@@ -688,8 +855,41 @@ defmodule PerimetrDrive.Postgres do
     :ok
   end
 
+  @doc """
+  Gives a top folder to another account, under a name that is free there, with these shares.
+  Like `revoke_member!/3` only for Base, which holds its settings alone and has asked who
+  may get it.
+  """
+  def give!(q, w, root, account, name, shares) do
+    %{num_rows: 1} =
+      q.(
+        """
+        UPDATE perimetr_drive.nodes SET owner_id=$3,name=$4,name_key=$5
+        WHERE workspace_id=$1 AND id=$2 AND parent_id IS NULL
+        """,
+        [w, root, account, name, Input.key(name)]
+      )
+
+    q.("DELETE FROM perimetr_drive.grants WHERE workspace_id=$1 AND root_id=$2", [w, root])
+
+    for {other, level} <- shares do
+      q.(
+        """
+        INSERT INTO perimetr_drive.grants(workspace_id,root_id,account_id,access_level)
+        VALUES ($1,$2,$3,$4)
+        """,
+        [w, root, other, level]
+      )
+    end
+
+    :ok
+  end
+
   # Organization names can contain underscores. Only a canonical office ID may follow.
   @office_scope "starts_with(workspace_id,$1) AND substr(workspace_id,length($1)+1) ~ '^[1-9][0-9]*$'"
+
+  @doc "The offices of the organization $1."
+  def office_scope, do: @office_scope
 
   def revoke_devices!(q, org, account) do
     for table <- ["devices", "locks"] do

@@ -3,6 +3,7 @@ defmodule PerimetrBase.Office do
   alias PerimetrBase.{
     Accounts,
     CatalogStore,
+    Clients,
     Computers,
     DB,
     Drive,
@@ -217,6 +218,7 @@ defmodule PerimetrBase.Office do
       end
 
     if DB.one(conn, sql, [id]), do: DB.reject(conn, reason)
+    if table == "offices" and Clients.in_office?(conn, id), do: DB.reject(conn, :has_clients)
     StructureStore.protect!(conn, table, id)
     CatalogStore.remove!(conn, table, id)
     1 = DB.run(conn, "DELETE FROM #{table} WHERE id = $1", [id])
@@ -278,7 +280,10 @@ defmodule PerimetrBase.Office do
          DB.one(conn, "SELECT id FROM users WHERE id = $1 AND password_hash IS NULL", [id]),
        do: DB.reject(conn, :reset)
 
-    if active == 0, do: Drive.remove!(conn, id, office_ids(conn, id))
+    if active == 0,
+      do: Drive.remove!(conn, id, office_ids(conn, id)),
+      else: Drive.welcome!(conn, id)
+
     1 = DB.run(conn, "UPDATE users SET active = $1 WHERE id = $2", [active, id])
     Accounts.revoke(conn, id)
     Computers.revoke_all(conn, id)
@@ -407,6 +412,7 @@ defmodule PerimetrBase.Office do
           else: removed
 
       Drive.remove!(conn, id, revoked)
+      if staff["active"] == 1 and p["role"] == "employee", do: Drive.welcome!(conn, id)
       # Lost rights end the computers too, and returning them brings none back. An
       # ordinary edit of the card does not ask anybody for the password again.
       if revoked != [] or p["role"] != staff["role"], do: Computers.revoke_all(conn, id)

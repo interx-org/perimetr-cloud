@@ -12,18 +12,21 @@ defmodule PerimetrBase.Input do
 
   def login(conn, params) do
     value = field(conn, params, "login") |> String.downcase()
-    unless Regex.match?(~r/\A[a-z0-9._-]{3,64}\z/, value), do: DB.reject(conn)
+    unless login?(value), do: DB.reject(conn)
     value
   end
 
+  def login?(value), do: Regex.match?(~r/\A[a-z0-9._-]{3,64}\z/, value)
+
   def password(conn, params, key \\ "password") do
     value = params[key]
-
-    unless is_binary(value) and byte_size(value) <= 256 and String.valid?(value) and
-             String.length(String.trim(value)) >= 12,
-           do: DB.reject(conn)
-
+    unless password?(value), do: DB.reject(conn)
     value
+  end
+
+  def password?(value) do
+    is_binary(value) and byte_size(value) <= 256 and String.valid?(value) and
+      String.length(String.trim(value)) >= 12
   end
 
   def id(conn, value) when is_binary(value) and byte_size(value) <= 18 do

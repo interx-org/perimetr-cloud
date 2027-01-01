@@ -4,12 +4,15 @@ defmodule PerimetrBase.DriveWeb do
   import PerimetrBase.HTML, only: [ht: 1, ht: 2]
 
   alias PerimetrBase.{
+    Clients,
     Drive,
+    DriveAccess,
     DriveDocs,
     DriveEditor,
     DriveFiles,
     DrivePreview,
     DriveRender,
+    DriveSearch,
     DriveStream,
     HTML,
     I18n,
@@ -132,7 +135,7 @@ defmodule PerimetrBase.DriveWeb do
     do: DriveFiles.show(conn, p, nonce, csrf)
 
   def call(conn, path, p, nonce, csrf) do
-    with {:ok, ctx} <- Drive.context(get_session(conn, "sid")),
+    with {:ok, ctx} <- Drive.web_context(get_session(conn, "sid")),
          true <- Enum.all?(p, fn {k, v} -> is_binary(v) or (k == "file" and is_tuple(v)) end),
          result <- dispatch(conn.method, path, p, ctx, csrf) do
       case result do
@@ -195,7 +198,7 @@ defmodule PerimetrBase.DriveWeb do
 
   # A bare page. Its policy allows this one script and a form post to the
   # document gateway, nothing else. The capability never enters a URL.
-  defp docs_page(conn, origin, cap, nonce) do
+  def docs_page(conn, origin, cap, nonce) do
     label = ht("drive.docs")
 
     body = """
@@ -220,7 +223,7 @@ defmodule PerimetrBase.DriveWeb do
       :not_found ->
         {404, "drive.missing"}
 
-      r when r in [:forbidden, :unauthorized] ->
+      r when r in [:forbidden, :unauthorized, :anonymous] ->
         {403, "drive.forbidden"}
 
       :read_only ->
@@ -247,6 +250,9 @@ defmodule PerimetrBase.DriveWeb do
       :too_many ->
         {507, "drive.folder_full"}
 
+      :too_many_copies ->
+        {507, "drive.copies_full"}
+
       :no_space ->
         {507, "drive.no_space"}
 
@@ -267,8 +273,9 @@ defmodule PerimetrBase.DriveWeb do
 
   # The browser gets the same refusals as a page. Only the work of others can be
   # confirmed, and the form repeats the head that the question was asked about.
-  def failure(%{path_info: ["drive", "restore"]} = c, {kind, details}, nonce, csrf)
-      when kind in [:editing, :others] do
+  def failure(%{path_info: ["drive", op]} = c, {kind, details}, nonce, csrf)
+      when (op == "restore" and kind in [:editing, :others]) or
+             (op == "keep" and kind == :editing) do
     p = c.body_params
 
     content =
@@ -291,65 +298,103 @@ defmodule PerimetrBase.DriveWeb do
             form("restore", csrf, "#{fields}#{hidden("confirmed", "1")}", ht("drive.restore"))
       end
 
-    back = ~s(<p><a href="/drive/history?id=#{h(p["id"])}">#{ht("drive.back_history")}</a></p>)
+    back =
+      if op == "restore",
+        do: ~s(<p><a href="/drive/history?id=#{h(p["id"])}">#{ht("drive.back_history")}</a></p>),
+        else: ~s(<p><a href="/drive">#{ht("drive.back")}</a></p>)
+
     content = "<section>#{content}#{back}</section>"
     body = HTML.render(:drive, content, nil, nil, csrf, nonce, nil, "/drive")
     c |> put_resp_content_type("text/html") |> send_resp(409, body)
   end
 
+  def failure(%{method: method} = conn, :anonymous, nonce, csrf)
+      when method in ["GET", "HEAD"] do
+    if is_binary(conn.req_cookies[DriveFiles.cookie()]) or
+         get_req_header(conn, "authorization") != [] do
+      failure(conn, :forbidden, nonce, csrf)
+    else
+      conn |> delete_session("sid") |> put_resp_header("location", "/") |> send_resp(303, "")
+    end
+  end
+
   def failure(conn, reason, nonce, csrf) do
     {status, key} = problem(reason)
     text = ht(key, @limits)
-    content = ~s(<section><p>#{text}</p><a href="/drive">#{ht("drive.back")}</a></section>)
+
+    {href, back} =
+      if reason in [:forbidden, :unauthorized, :anonymous],
+        do: {"/", ht("error.home")},
+        else: {"/drive", ht("drive.back")}
+
+    content = ~s(<section><p>#{text}</p><a href="#{href}">#{back}</a></section>)
     body = HTML.render(:drive, content, nil, nil, csrf, nonce, nil, "/drive")
     conn |> put_resp_content_type("text/html") |> send_resp(status, body)
   end
+
+  defp dispatch("GET", [], %{"q" => q} = p, ctx, csrf) when q != "" do
+    page = if p["page"], do: number(p["page"]), else: 1
+
+    with {:ok, found} <- DriveSearch.find(ctx.session, q, page) do
+      more =
+        if page < PerimetrDrive.Search.pages() and found.total > page * 50,
+          do: next(%{"q" => q, "page" => page + 1})
+
+      count =
+        if found.total == 0,
+          do: ht("drive.not_found"),
+          else: ht("drive.found", %{"count" => found.total})
+
+      reading =
+        if found.waiting > 0,
+          do: ~s(<p class="path">#{ht("drive.reading", %{"count" => found.waiting})}</p>)
+
+      {:html,
+       """
+       #{head(ctx, q, Clients.outsiders(ctx.session))}
+       <section><h2>#{ht("drive.results")}</h2><p>#{count}</p>#{reading}
+       #{Enum.map_join(found.items, &found(&1, csrf))}
+       #{more}</section>
+       """}
+    end
+  end
+
+  defp dispatch("GET", [page] = path, p, ctx, csrf)
+       when page in ["access", "clients", "person", "move"],
+       do: DriveAccess.page(path, p, ctx, csrf)
+
+  defp dispatch("POST", [action], p, ctx, csrf)
+       when action in ["share", "unshare", "move", "undelete", "keep"],
+       do: DriveAccess.act(action, p, ctx, csrf)
 
   defp dispatch("GET", [], p, ctx, csrf) do
     d = Drive.handle()
     s = ctx.session
     folder = p["folder"]
-    q = p["q"]
-    search = q not in [nil, ""]
-    cursor = p["after"]
+    people = Clients.outsiders(s)
 
     with {:ok, {node, right}} <-
            if(folder, do: D.rights(d, s, folder), else: {:ok, {nil, :owner}}),
-         {:ok, nodes} <-
-           if(search, do: D.search(d, s, q, cursor), else: D.list(d, s, folder, cursor)),
-         {:ok, controls} <- if(search, do: {:ok, ""}, else: controls(s, node, right, csrf)) do
-      title =
-        cond do
-          search -> ht("drive.results")
-          node -> h(node.name)
-          true -> ht("drive.home")
-        end
-
+         {:ok, nodes} <- D.list(d, s, folder, p["after"]),
+         {:ok, controls} <- controls(s, node, right, csrf) do
       up =
-        if node && !search,
+        if node,
           do: ~s(<a href="#{h(folder_url(node.parent_id))}">↑ #{ht("drive.up")}</a>),
           else: ""
 
       more =
         if length(nodes) == 50 do
-          params =
-            if search, do: %{"q" => q}, else: if(folder, do: %{"folder" => folder}, else: %{})
-
-          url = URI.encode_query(Map.put(params, "after", List.last(nodes).id))
-
-          ~s(<a href="/drive?#{h(url)}">#{ht("drive.next")} #{if Locale.direction() == "rtl", do: "←", else: "→"}</a>)
+          params = if folder, do: %{"folder" => folder}, else: %{}
+          next(Map.put(params, "after", List.last(nodes).id))
         end
 
       {:html,
        """
-       <small>#{ht("drive.office", %{"office" => ctx.office})}</small><h1><a href="/drive">#{ht("nav.drive")}</a></h1>
-       <a href="/drive/bin">#{ht("drive.bin")}</a>
-       <form method="get" action="/drive" class="row search"><label>#{ht("drive.search")}
-       <input type="search" name="q" value="#{h(q)}" placeholder="#{ht("drive.placeholder")}"></label>
-       <button>#{ht("search.submit")}</button></form>
-       <section>#{up}<h2>#{title}</h2>
-       #{if nodes == [], do: "<p>#{ht("drive.empty")}</p>", else: Enum.map_join(nodes, &row(&1, csrf, !search and right in [:owner, :write]))}
-       #{more}</section>#{controls}
+       #{head(ctx, nil, people)}
+       <section>#{up}<h2>#{if node, do: h(node.name), else: ht("drive.home")}</h2>
+       #{if node, do: DriveAccess.links(ctx, node, right, people)}
+       #{if nodes == [], do: "<p>#{ht("drive.empty")}</p>", else: rows(ctx, nodes, csrf, node && right, people)}
+       #{more}</section>#{if node == nil, do: DriveAccess.waiting(ctx, people, csrf)}#{controls}
        """}
     end
   end
@@ -470,6 +515,7 @@ defmodule PerimetrBase.DriveWeb do
 
     with {:ok, {n, right}} <- D.rights(d, ctx.session, p["id"]),
          {:ok, vs} <- D.versions(d, ctx.session, n.id, number(p["after"] || "0")) do
+      people = Clients.outsiders(ctx.session)
       fields = hidden("id", n.id) <> hidden("expected", n.version)
 
       upload =
@@ -487,7 +533,7 @@ defmodule PerimetrBase.DriveWeb do
 
       rows =
         Enum.map_join(shown, fn v ->
-          author = if name = authors[v.version], do: "<bdi>#{h(name)}</bdi>"
+          author = author(authors[v.version], people)
 
           restore =
             if right != :read and v.version != n.version,
@@ -508,7 +554,8 @@ defmodule PerimetrBase.DriveWeb do
       {:html,
        """
        <a href="#{h(folder_url(n.parent_id))}">↑ #{ht("drive.folder_link")}</a><h1>#{h(n.name)}</h1>
-       #{edit_form(n, csrf, right in [:owner, :write])}
+       #{DriveAccess.marks(ctx, [n], people).(n)}#{edit_form(n, csrf, right in [:owner, :write])}
+       #{DriveAccess.links(ctx, n, right, people)}#{DriveAccess.waiting(ctx, people, csrf, n.id)}
        <section><h2>#{ht("drive.current", %{"version" => n.version})}</h2>#{rows}#{more}#{all}</section>
        #{if upload, do: "<section>" <> upload <> trash_form(n, csrf) <> "</section>"}
        """}
@@ -529,7 +576,7 @@ defmodule PerimetrBase.DriveWeb do
               do: ht("drive.folder"),
               else: ht("drive.current", %{"version" => n.version})
 
-          ~s(<div class="contact"><bdi>#{h(n.name)}</bdi><span>#{kind}</span>#{parent}#{form("undelete", csrf, hidden("id", n.id), ht("drive.restore"))}</div>)
+          ~s(<div class="contact"><bdi>#{h(n.name)}</bdi><span>#{kind}</span>#{parent}#{form("undelete", csrf, hidden("id", n.id) <> hidden("name", n.name), ht("drive.restore"))}</div>)
         end)
 
       more =
@@ -607,9 +654,6 @@ defmodule PerimetrBase.DriveWeb do
 
         {"trash", _} ->
           D.trash(d, s, p["id"], number(p["expected"]))
-
-        {"undelete", _} ->
-          D.undelete(d, s, p["id"])
 
         {"grant", _} ->
           D.grant(d, s, root, p["target"], %{"read" => :read, "write" => :write}[p["role"]])
@@ -759,11 +803,86 @@ defmodule PerimetrBase.DriveWeb do
     end
   end
 
-  defp row(%{kind: :folder} = n, _, _),
-    do:
-      ~s(<div class="contact"><a href="#{h(folder_url(n.id))}">#{h(n.name)}</a><span>#{ht("drive.folder")}</span></div>)
+  defp head(ctx, q, people) do
+    """
+    <small>#{ht("drive.office", %{"office" => ctx.office})}</small><h1><a href="/drive">#{ht("nav.drive")}</a></h1>
+    <a href="/drive/bin">#{ht("drive.bin")}</a>#{DriveAccess.entrance(people)}
+    <form method="get" action="/drive" class="row search"><label>#{ht("drive.search")}
+    <input type="search" name="q" value="#{h(q)}" placeholder="#{ht("drive.placeholder")}"></label>
+    <button>#{ht("search.submit")}</button></form>
+    """
+  end
 
-  defp row(n, csrf, writable) do
+  defp next(params) do
+    arrow = if Locale.direction() == "rtl", do: "←", else: "→"
+    ~s(<a href="/drive?#{h(URI.encode_query(params))}">#{ht("drive.next")} #{arrow}</a>)
+  end
+
+  # Names, folders and extracts are written by people: all of them are escaped.
+  defp found(n, csrf) do
+    folder =
+      case Enum.drop(n.path, -1) do
+        [] ->
+          nil
+
+        folders ->
+          ~s(<p class="path" dir="auto"><a href="#{h(folder_url(n.parent_id))}">#{h(Enum.join(folders, " / "))}</a></p>)
+      end
+
+    extract =
+      Enum.map_join(n.snippet, fn
+        {:hit, text} -> "<mark>#{h(text)}</mark>"
+        {:text, text} -> h(text)
+      end)
+
+    extract = if extract != "", do: ~s(<p class="extract" dir="auto">#{extract}</p>)
+
+    # The rest speaks for itself.
+    state =
+      case n.state do
+        :empty -> "drive.no_text"
+        :waiting -> "drive.text_waiting"
+        :failed -> "drive.text_failed"
+        :protected -> "drive.text_protected"
+        :large -> "drive.text_large"
+        _ -> nil
+      end
+
+    state = if state, do: ~s(<p class="path">#{ht(state)}</p>)
+    ~s(<div class="found">#{row(n, csrf, false)}#{folder}#{extract}#{state}</div>)
+  end
+
+  # `right` is that to the folder they are in, or nil at the top.
+  defp rows(ctx, nodes, csrf, right, people) do
+    mark = DriveAccess.marks(ctx, nodes, people)
+
+    Enum.map_join(nodes, fn n ->
+      access =
+        if people != %{} and right == :owner,
+          do: ~s(<a href="/drive/access?id=#{h(n.id)}">#{ht("access.link")}</a>)
+
+      row(n, csrf, right in [:owner, :write], "#{mark.(n)}#{access}")
+    end)
+  end
+
+  # A name is that of an employee, or of a person of a client with the company. Who has no
+  # clients sees what they always did.
+  defp author(nil, _), do: nil
+  defp author(%{author: name}, people) when people == %{}, do: name && "<bdi>#{h(name)}</bdi>"
+
+  defp author(version, _) do
+    names = Enum.reject([version.author | version.coauthors], &is_nil/1)
+    time = String.slice(version.time, 0, 16) |> String.replace("T", " ")
+    ~s(<span><bdi>#{h(Enum.join(names, ", "))}</bdi> · #{h(time)} UTC</span>)
+  end
+
+  defp row(n, csrf, writable, more \\ nil)
+
+  defp row(%{kind: :folder} = n, _, _, more),
+    do:
+      ~s(<div class="contact"><a href="#{h(folder_url(n.id))}">#{h(n.name)}</a><span>#{ht("drive.folder")}</span>#{more}</div>)
+
+  defp row(n, csrf, writable, more) do
     preview =
       if DriveRender.format(n.name) do
         fields = hidden("id", n.id) <> hidden("expected", n.version)
@@ -772,12 +891,12 @@ defmodule PerimetrBase.DriveWeb do
 
     """
     <div class="contact"><a href="/drive/download?id=#{h(n.id)}" download>#{h(n.name)}</a>
-    <a href="/drive/history?id=#{h(n.id)}">#{ht("drive.history", %{"version" => n.version})}</a>#{preview}#{edit_form(n, csrf, writable)}</div>
+    <a href="/drive/history?id=#{h(n.id)}">#{ht("drive.history", %{"version" => n.version})}</a>#{more}#{preview}#{edit_form(n, csrf, writable)}</div>
     """
   end
 
-  defp folder_url(nil), do: "/drive"
-  defp folder_url(id), do: "/drive?folder=" <> id
+  def folder_url(nil), do: "/drive"
+  def folder_url(id), do: "/drive?folder=" <> id
 
   defp number(value) when is_binary(value) do
     if Regex.match?(~r/\A[0-9]{1,10}\z/, value), do: String.to_integer(value)
@@ -785,7 +904,7 @@ defmodule PerimetrBase.DriveWeb do
 
   defp number(_), do: nil
   defp h(v), do: Phoenix.HTML.html_escape(v || "") |> Phoenix.HTML.safe_to_string()
-  defp hidden(k, v), do: ~s(<input type="hidden" name="#{k}" value="#{h(v)}">)
+  def hidden(k, v), do: ~s(<input type="hidden" name="#{k}" value="#{h(v)}">)
 
   defp file_input do
     """
@@ -795,7 +914,7 @@ defmodule PerimetrBase.DriveWeb do
     """
   end
 
-  defp form(action, csrf, fields, label) do
+  def form(action, csrf, fields, label) do
     enctype = if action in ["upload", "version"], do: ~s(enctype="multipart/form-data")
 
     """

@@ -6,8 +6,9 @@ Code.require_file("../office_legacy.exs", __DIR__)
 defmodule PerimetrCloud.OfficeTest do
   @moduledoc "The whole editor side with real sockets. The engine, systemd and Drive are stand-ins."
   use ExUnit.Case, async: false
+  alias PerimetrCloud.External.Places
   alias PerimetrCloud.{Office, OfficePrograms}
-  alias PerimetrCloud.Office.{Assets, Engine, Gateway, Jwt, Pending, Relay, Rooms}
+  alias PerimetrCloud.Office.{Assets, Engine, Gateway, Jwt, Page, Pending, Relay, Rooms}
   alias PerimetrCloud.OfficeDrive, as: Drive
   alias PerimetrCloud.OfficeLegacy, as: Old
   import PerimetrCloud.OfficeFixtures
@@ -278,6 +279,8 @@ defmodule PerimetrCloud.OfficeTest do
   test "a grant opens a page with a signed configuration", ctx do
     up(ctx)
     p = open(ctx, "7")
+    # Only outside a picture has a limit of ours.
+    refute is_map_key(p.config, "picture")
 
     assert header(p.page, "set-cookie") == [
              "__Host-PerimetrDocs=#{p.sid}; Secure; HttpOnly; SameSite=Strict; Path=/"
@@ -842,28 +845,48 @@ defmodule PerimetrCloud.OfficeTest do
 
   test "the page says goodbye only after a confirmed save", _ do
     page = File.read!("lib/perimetr_cloud/office/page.html")
-    assert length(String.split(page, "'Сохранено")) == 2
-    refute page =~ "Изменения переданы"
+    assert length(String.split(page, "words.saved")) == 2
+    # All its words come from the translations.
+    refute page =~ ~r/\p{Cyrillic}/u
     assert length(String.split(page, "/session-close")) == 2
-    assert page =~ "if(ok&&turn===closing)await(bye=fetch('/session-close'"
+    assert page =~ "if(ok&&turn===closing)await(bye=goodbye())"
     # Recovered edits are already in their copy: a page without edits has nothing to lose.
-    assert page =~ "if(code==='saved'||!edited&&(code==='live'||code==='copy'))return true"
-    # Every notice of a room has its text.
-    for code <- ~w(stopped full await_peer denied pending conflict copy handoff retry),
-        do: assert(page =~ code <> ":'")
+    assert page =~ "limit()"
+
+    assert page =~
+             "if(code==='saved'||code==='copies'||last.includes(code)||!edited&&(code==='live'||code==='copy'))return true"
+
+    # Every notice of a room has its text, in every language.
+    for code <-
+          ~w(limit reopen reopen_copy copy_end copies_end stopped full copies await_peer denied pending conflict copy handoff retry),
+        do: assert(code in Page.notices())
+
+    config = &%{editorConfig: %{lang: &1}}
+
+    for {lang, _} <- PerimetrBase.Locale.languages(), outside <- [false, true] do
+      {html, _} = Page.render(config.(lang), "/back", outside)
+      assert html =~ ~s(<html lang="#{lang}" dir="#{if lang == "ar", do: "rtl", else: "ltr"}">)
+      refute html =~ "@@"
+      if lang != "ru", do: refute(html =~ ~r/\p{Cyrillic}/u)
+    end
+
+    {html, _} = Page.render(config.("ru"), "/", true)
+    assert html =~ "← Файлы" and html =~ "она у сотрудников" and html =~ "доступ забрали"
+    refute html =~ "← Диск"
   end
 
-  test "a field of a PDF form keeps the letters typed while its font is loading", _ do
+  test "editable documents and PDF forms keep letters refused during lock or font waits", _ do
     page = File.read!("lib/perimetr_cloud/office/page.html")
-    # Only a PDF that may be edited, and as soon as it is open.
-    assert page =~ "if(pdf&&!view)keepLetters()"
-    # The engine drops keys while it fetches a font, so the font comes first.
-    assert page =~ "asc_loadFontsFromServer(['Open Sans'])"
+    # Every editable document, not only PDF, and never a view-only page.
+    assert page =~ "if(editMode&&!view)keepLetters()"
+    # The engine drops keys while it fetches a PDF font, so the font comes first.
+    assert page =~ "if(pdf)a.asc_loadFontsFromServer?.(['Open Sans'])"
     # A refused letter waits, and closing waits for it.
     assert page =~ "const done=enter.apply(a,x);if(done!==false)return done"
     assert page =~ "if(held.length);else if(modified||open())"
     # A click elsewhere must not carry the letters into another field.
-    assert page =~ "addEventListener('mousedown',leave,true)"
+    assert page =~
+             "for(const type of ['pointerdown','mousedown'])w.addEventListener(type,press,true)"
   end
 
   ## Old formats
@@ -1163,10 +1186,161 @@ defmodule PerimetrCloud.OfficeTest do
 
     assert_receive {:frame, :text, _}, 3000
     assert state(ctx, p) == "saving"
-    assert Relay.change?(~s(42["message",{"type":"saveChanges"}]))
-    refute Relay.change?(~s(42["message",{"text":"\\"type\\":\\"saveChanges\\""}]))
-    refute Relay.change?(String.duplicate("x", 200) <> ~s("type":"saveChanges"))
-    refute Relay.change?("")
+  end
+
+  defp packet(fields), do: "42" <> Jason.encode!(["message", fields])
+
+  # Every message of the pages of the editor 10.0.0 that is no edit, with its real fields.
+  defp service do
+    auth = %{
+      type: "auth",
+      docid: "k",
+      token: String.duplicate("t", 3000),
+      user: %{id: "7-a", username: "Имя"},
+      block: [],
+      openCmd: %{c: "open", id: "k", format: "docx"},
+      permissions: %{edit: true},
+      supportAuthChangesAck: true
+    }
+
+    messages = [
+      auth,
+      %{type: "authChangesAck"},
+      %{type: "getLock", block: ["0_12"]},
+      %{type: "isSaveLock", syncChangesIndex: 4},
+      %{type: "unSaveLock"},
+      %{
+        type: "unLockDocument",
+        isSave: true,
+        unlock: false,
+        deleteIndex: nil,
+        releaseLocks: true
+      },
+      %{type: "unLockDocument", isSave: false, unlock: true, deleteIndex: -1},
+      %{type: "unLockDocument", isSave: true},
+      %{type: "getMessages"},
+      %{type: "message", message: ~s("type":"saveChanges")},
+      %{type: "cursor", cursor: "12;AgAAADEA;0;1"},
+      %{type: "clientLog", level: "error", msg: "x"},
+      %{type: "extendSession", idletime: 1000},
+      %{type: "forceSaveStart"},
+      %{type: "rpc", responseKey: 1, data: %{type: "sendForm"}},
+      %{type: "openDocument", message: %{c: "imgurls", id: "k", data: ["a.png"]}},
+      %{type: "close"}
+    ]
+
+    ~w(1 2 3 5 6 2probe 3probe 40 41) ++
+      ["40" <> Jason.encode!(%{data: auth, token: "t", session: nil})] ++
+      ["40" <> Jason.encode!(%{token: "t"})] ++ Enum.map(messages, &packet/1)
+  end
+
+  test "an employee reads real names where the engine knows none" do
+    labels = %{"7-aa" => "Мария Петрова", "10-bb" => "Ольга Ким (Ромашка)"}
+
+    state =
+      ~s(42["message",{"type":"connectState","participantsTimestamp":17670000000001,"participants":[) <>
+        ~s({"id":"7-aa1","idOriginal":"7-aa","username":"Сотрудник","indexUser":1,"view":false},) <>
+        ~s({"id":"10-bb2","idOriginal":"10-bb","username":"Клиент","indexUser":2,"view":false},) <>
+        ~s({"id":"9-cc3","idOriginal":"9-cc","username":"Клиент"}],"waitAuth":false}])
+
+    named = Relay.with_names(state, labels)
+
+    assert named ==
+             state
+             |> String.replace(
+               ~s("7-aa","username":"Сотрудник"),
+               ~s("7-aa","username":"Мария Петрова")
+             )
+             |> String.replace(
+               ~s("10-bb","username":"Клиент"),
+               ~s|"10-bb","username":"Ольга Ким (Ромашка)"|
+             )
+
+    chat =
+      ~s(42["message",{"type":"message","messages":[{"useridoriginal":"10-bb","username":"Клиент","message":"да"}]}])
+
+    assert Relay.with_names(chat, labels) =~ "Ольга Ким (Ромашка)"
+
+    # Nothing else is touched, not even a text about names or one that is no JSON.
+    for text <- [
+          ~s(42["message",{"type":"saveChanges","changes":["username"]}]),
+          ~s(42["message",{"type":"message","username":"Клиент"}]),
+          ~s(42["message",{"username":),
+          ~s(451-["username"]),
+          "3",
+          ""
+        ],
+        do: assert(Relay.with_names(text, labels) == text)
+  end
+
+  test "only what is known to be no edit does not count as one" do
+    for text <- service(), do: assert({text, Relay.change?(text)} == {text, false})
+    save = ~s("type":"saveChanges","changes":"[]")
+    long = String.duplicate("x", 70_000)
+
+    for text <- [
+          packet(%{type: "saveChanges", changes: "[]"}),
+          ~s(42["message",{#{save}}]),
+          # The same for the engine, however it is written.
+          ~s(42["message",{"changes":"#{String.duplicate("x", 200)}","type":"saveChanges"}]),
+          ~s(42["message",{"type" :"saveChanges","changes":"[]"}]),
+          ~s(42 ["message", {"type": "saveChanges"}]),
+          ~S(42["message",{"type":"save\u0043hanges","changes":"[]"}]),
+          ~S(42["message",{"typ\u0065":"saveChanges","changes":"[]"}]),
+          ~s(42["message",{"type":"cursor",#{save}}]),
+          ~s(42["message",{"changes":"#{long}","type":"saveChanges"}]),
+          ~s(42/,["message",{#{save}}]),
+          ~s(421["message",{#{save}}]),
+          ~s(451-["message",{"type":"cursor","changes":{"_placeholder":true,"num":0}}]),
+          "40" <> Jason.encode!(%{data: %{type: "saveChanges", changes: "[]"}}),
+          "40/x," <> Jason.encode!(%{}),
+          # Takes back what was saved in the engine.
+          packet(%{type: "unLockDocument", isSave: true, deleteIndex: 3}),
+          ~s(42["message",{"type":"unLockDocument","deleteIndex":null,"deleteIndex":3}]),
+          # Unknown, too long or no message at all.
+          packet(%{type: "somethingNew"}),
+          packet(%{text: "without a type"}),
+          packet(~s({#{save}})),
+          packet(%{type: "message", message: long}),
+          ~s(42["message",{"type":"cursor"},{#{save}}]),
+          ~s(42["other",{"type":"cursor"}]),
+          ~s(42["message",{"type":"cursor"}),
+          <<"42[\"message\",{\"type\":\"cursor\",\"cursor\":\"", 255, "\"}]">>,
+          "bNDJb",
+          "x",
+          ""
+        ],
+        do: assert({text, Relay.change?(text)} == {text, true})
+  end
+
+  test "service messages leave the state of the page alone, on both ways", ctx do
+    up(ctx)
+    p = connected(ctx, "7")
+    count = length(service())
+
+    for text <- service(), do: say(p.ws, {:text, text})
+    for _ <- 1..count, do: assert_receive({:frame, :text, _}, 3000)
+    assert state(ctx, p) == "live"
+
+    path = "/doc/#{p.key}/c/"
+    put(ctx, path, {200, [], "ok"})
+    own = [{"Origin", ctx.origin} | p.cookie]
+    assert request(ctx, "POST", path, own, Enum.join(service(), "\x1e")).status == 200
+    assert state(ctx, p) == "live"
+
+    # One edit among them is enough.
+    hidden = ~s(42["message",{"changes":"[]","type" : "saveChanges"}])
+    body = Enum.join(service() ++ [hidden, "3"], "\x1e")
+    assert request(ctx, "POST", path, own, body).status == 200
+    assert state(ctx, p) == "saving"
+  end
+
+  test "a binary message is no service message", ctx do
+    up(ctx)
+    p = connected(ctx, "7")
+    say(p.ws, {:binary, packet(%{type: "cursor"})})
+    assert_receive {:frame, :binary, _}, 3000
+    assert state(ctx, p) == "saving"
   end
 
   test "a WebSocket only for the own document from the own page", ctx do
@@ -1289,6 +1463,59 @@ defmodule PerimetrCloud.OfficeTest do
     assert {:error, _} = inside(ctx, "GET", "/in/#{tail(p)}.docx")
   end
 
+  @tag :capture_log
+  test "a result for a person outside carries the outside name of the editor", ctx do
+    up(ctx)
+    p = open(ctx, "7")
+
+    outside = fn m ->
+      %{m | url: String.replace(m.url, ctx.origin, "https://docs.example.org")}
+    end
+
+    # Nobody told of such a name.
+    assert callback(ctx, p, outside.(result(ctx, p, docx("one")))) == 1
+
+    missing = Path.join(ctx.home, "missing")
+
+    start_supervised!(
+      {PerimetrCloud.External,
+       %{
+         server: "127.0.0.1",
+         port: 9,
+         site: "cloud.example.org",
+         docs: "docs.example.org",
+         cert: missing,
+         key: missing,
+         server_cert: missing,
+         spare: 1,
+         rate: nil,
+         pages: nil
+       }}
+    )
+
+    assert callback(ctx, p, outside.(result(ctx, p, docx("two")))) == 0
+
+    other = %{
+      result(ctx, p, docx("three"))
+      | url: "https://cloud.example.org/cache/files/data/#{p.key}_1/output.docx?md5=x"
+    }
+
+    assert callback(ctx, p, other) == 1
+
+    stop_supervised!(PerimetrCloud.External)
+    assert callback(ctx, p, outside.(result(ctx, p, docx("four")))) == 1
+  end
+
+  test "each address opens only the documents of its own people", ctx do
+    up(ctx)
+    employee = Drive.grant(ctx.drive, "f1", "7")
+    client = Drive.grant(ctx.drive, "f1", "1000000000001", external: true)
+    refused = {:error, :unavailable}
+    assert Rooms.start(client, false) == refused
+    assert Rooms.start(employee, true) == refused
+    assert {:ok, _, _} = Rooms.start(client, true)
+  end
+
   test "a signed result is published", ctx do
     up(ctx)
     p = open(ctx, "7")
@@ -1397,6 +1624,529 @@ defmodule PerimetrCloud.OfficeTest do
     assert Callback.departure(%{}) == nil
   end
 
+  defp user(ctx, p) do
+    [{pid, _}] = Registry.lookup(Office.Registry, {:session, p.sid})
+    assert ctx
+    [{ident, _}] = :sys.get_state(pid).rooms[p.key].users
+    ident
+  end
+
+  ## Memory for people outside
+
+  # The way in from outside, without the server in the internet before it.
+  defp gate(transport \\ []) do
+    start_supervised!({Places, []})
+
+    {:ok, {_, port}} =
+      {Bandit,
+       plug: {PerimetrCloud.External.Router, %{site: "site.test", docs: "docs.test", pages: nil}},
+       ip: {127, 0, 0, 1},
+       port: 0,
+       startup_log: false,
+       http_options: [compress: false, log_protocol_errors: false],
+       thousand_island_options: [
+         num_acceptors: 4,
+         num_connections: 40,
+         read_timeout: 18_000,
+         transport_options: transport
+       ]}
+      |> Supervisor.child_spec(id: :gate)
+      |> start_supervised!()
+      |> ThousandIsland.listener_info()
+
+    port
+  end
+
+  defp guest(ctx, user \\ "1000000000001") do
+    cap = Drive.grant(ctx.drive, "f1", user, external: true)
+    {:ok, sid, config} = Rooms.start(cap, true)
+    key = config.document.key
+    put(ctx, "/doc/#{key}/c/", :socket)
+    %{cap: cap, sid: sid, key: key}
+  end
+
+  defp knock(port, lines, body \\ "", options \\ []) do
+    {:ok, s} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, {:active, false} | options])
+    head = for line <- lines ++ ["Host: docs.test", "", ""], do: Enum.intersperse([line], "\r\n")
+    :ok = :gen_tcp.send(s, [Enum.intersperse(head, "\r\n"), body])
+    s
+  end
+
+  defp join(port, p) do
+    s =
+      knock(port, [
+        "GET /doc/#{p.key}/c/?EIO=4&transport=websocket HTTP/1.1",
+        "Origin: https://docs.test",
+        "Cookie: __Host-PerimetrDocs=#{p.sid}",
+        "Connection: Upgrade",
+        "Upgrade: websocket",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+      ])
+
+    {:ok, "HTTP/1.1 " <> <<status::binary-3>> <> _} = :gen_tcp.recv(s, 0, 5000)
+    {status, s}
+  end
+
+  # The beginning of a message of the browser, or all of it.
+  defp frame(size), do: <<0x81, 1::1, 127::7, size::64, 0::32>>
+
+  defp open?(s) do
+    case :gen_tcp.recv(s, 0, 300) do
+      {:ok, _} -> open?(s)
+      {:error, :timeout} -> true
+      _ -> false
+    end
+  end
+
+  defp held(before) do
+    Process.sleep(300)
+    memory() - before
+  end
+
+  defp memory do
+    for pid <- Process.list(), do: :erlang.garbage_collect(pid)
+    :erlang.memory(:total)
+  end
+
+  test "a page outside has two connections, and each holds one short message at most", ctx do
+    up(ctx)
+    port = gate()
+    p = guest(ctx)
+    before = memory()
+    part = :binary.copy("x", Places.message() - 1_000_000)
+
+    sockets =
+      for _ <- 1..6 do
+        {"101", s} = join(port, p)
+        :ok = :gen_tcp.send(s, [frame(Places.message()), part])
+        s
+      end
+
+    assert held(before) < 3 * Places.message()
+    assert Enum.map(sockets, &open?/1) == [false, false, false, false, true, true]
+
+    # Longer than anything an editor sends: refused before it is here.
+    {"101", s} = join(port, p)
+    :gen_tcp.send(s, [frame(90_000_000), part])
+    refute open?(s)
+
+    # An employee keeps the limit of the engine.
+    q = connected(ctx, "7")
+    long = String.duplicate("y", Places.message() + 1)
+    say(q.ws, {:text, long})
+    assert_receive {:frame, :text, ^long}, 5_000
+  end
+
+  # Whether both parts together are too long is known only when the second one is here.
+  test "a message in two parts holds what is counted for a connection", ctx do
+    up(ctx)
+    port = gate()
+    p = guest(ctx)
+    size = Places.message()
+    before = memory()
+
+    sockets =
+      for _ <- 1..2 do
+        {"101", s} = join(port, p)
+        :ok = :gen_tcp.send(s, [<<0x01, 1::1, 127::7, size::64, 0::32>>, :binary.copy("x", size)])
+        rest = :binary.copy("x", size - 1_000)
+        :ok = :gen_tcp.send(s, [<<0x80, 1::1, 127::7, size::64, 0::32>>, rest])
+        s
+      end
+
+    held = div(held(before), 2)
+    assert held in (2 * size)..Places.connection()
+    for s <- sockets, do: :gen_tcp.close(s)
+  end
+
+  test "the longest message that is allowed outside arrives", ctx do
+    up(ctx)
+    {"101", s} = join(gate(), guest(ctx))
+    text = String.duplicate("z", Places.message())
+    :ok = :gen_tcp.send(s, [frame(byte_size(text)), text])
+    assert_receive {:frame, :text, ^text}, 5_000
+  end
+
+  test "a picture beyond the limit is refused by the page outside, not by a lost connection",
+       ctx do
+    up(ctx)
+    gate()
+    cap = Drive.grant(ctx.drive, "f1", "1000000000001", external: true)
+    {:ok, _, %{picture: most}} = Rooms.start(cap, true)
+    # With the rest of its message.
+    assert most in (Places.message() - 100_000)..(Places.message() - 1_000)
+  end
+
+  test "without WebSocket the longest message from outside arrives too", ctx do
+    up(ctx)
+    port = gate()
+    p = guest(ctx)
+    path = "/doc/#{p.key}/c/"
+    put(ctx, path, {200, [], "ok"})
+
+    post = fn size, sent ->
+      port
+      |> knock(
+        [
+          "POST #{path} HTTP/1.1",
+          "Origin: https://docs.test",
+          "Cookie: __Host-PerimetrDocs=#{p.sid}",
+          "Content-Length: #{size}",
+          "Connection: close"
+        ],
+        :binary.copy("x", sent)
+      )
+      |> tcp_all([])
+      |> answer()
+    end
+
+    assert post.(Places.message(), Places.message()).status == 200
+    # Refused by its length alone.
+    assert post.(Places.message() + 1, 0).status == 403
+  end
+
+  test "outside nothing is read or given before the session is known", ctx do
+    up(ctx)
+    port = gate()
+    p = guest(ctx)
+    before = memory()
+    body = :binary.copy("x", 1_500_000)
+
+    strangers =
+      for cookie <- [[], ["Cookie: __Host-PerimetrDocs=#{String.duplicate("a", 32)}"]],
+          path <- ["/doc/#{p.key}/c/", "/anything", "/start"],
+          _ <- 1..6 do
+        head = ["POST #{path} HTTP/1.1", "Origin: https://docs.test", "Content-Length: 2097152"]
+        s = knock(port, head ++ cookie)
+        :gen_tcp.send(s, body)
+        s
+      end
+
+    # All of them are refused, although the request has not ended.
+    for s <- strangers do
+      case :gen_tcp.recv(s, 0, 2_000) do
+        {:ok, answer} -> assert answer =~ "HTTP/1.1 403"
+        {:error, reason} -> assert reason == :closed
+      end
+    end
+
+    assert held(before) < 5_000_000
+
+    # Inside the fixed files need no session. Outside everything does.
+    for {cookie, status} <- [{[], "403"}, {["Cookie: __Host-PerimetrDocs=#{p.sid}"], "200"}] do
+      s = knock(port, ["GET #{@api} HTTP/1.1" | cookie])
+      assert {:ok, "HTTP/1.1 " <> <<^status::binary-3>> <> _} = :gen_tcp.recv(s, 0, 2_000)
+    end
+
+    # The session of an employee is no session here.
+    s =
+      knock(port, [
+        "GET #{@api} HTTP/1.1",
+        "Cookie: __Host-PerimetrDocs=#{open(ctx, "7", edit: false).sid}"
+      ])
+
+    assert {:ok, "HTTP/1.1 403" <> _} = :gen_tcp.recv(s, 0, 2_000)
+  end
+
+  test "a page outside learns that its session has ended", ctx do
+    up(ctx)
+    port = gate()
+    p = guest(ctx)
+    gone = user(ctx, p)
+    # The second one comes in when the first is connected.
+    {"101", _} = join(port, p)
+    [{pid, _}] = Registry.lookup(Office.Registry, {:session, p.sid})
+    wait_for(fn -> :sys.get_state(pid).rooms[p.key].launch == nil end)
+    assert guest(ctx, "1000000000002").key == p.key
+    [{^gone, _}, {stay, _}] = :sys.get_state(pid).rooms[p.key].users
+
+    ask = fn method, path, lines ->
+      port
+      |> knock([
+        "#{method} #{path} HTTP/1.1",
+        "Cookie: __Host-PerimetrDocs=#{p.sid}",
+        "Connection: close" | lines
+      ])
+      |> tcp_all([])
+      |> answer()
+    end
+
+    state = fn lines -> ask.("GET", "/session-state", ["Sec-Fetch-Site: same-origin" | lines]) end
+    assert state.([]).body == "live"
+    # The engine says that this person has left as soon as the connection is lost.
+    assert {:ok, _} = Rooms.left(p.key, gone, stay)
+    # Not a refusal: with that the page would wait for the Drive for ever.
+    assert %{status: 200, body: "denied"} = state.([])
+    assert ask.("GET", "/session-state", []).status == 403
+    assert state.(["Content-Length: 5"]).status == 403
+    assert ask.("GET", @api, []).status == 403
+  end
+
+  test "one person sends only a few long requests at the same time", ctx do
+    up(ctx)
+    port = gate()
+    p = guest(ctx)
+    put(ctx, "/doc/#{p.key}/c/", {200, [], "ok"})
+    before = memory()
+
+    send_one = fn size ->
+      head = [
+        "POST /doc/#{p.key}/c/ HTTP/1.1",
+        "Origin: https://docs.test",
+        "Cookie: __Host-PerimetrDocs=#{p.sid}",
+        "Content-Length: #{size}"
+      ]
+
+      knock(port, head, :binary.copy("x", min(size, 1_500_000)))
+    end
+
+    sockets = for _ <- 1..10, do: send_one.(2_000_000)
+    assert held(before) < 3 * 2_097_152
+    # Short ones go on beside them.
+    assert {:ok, "HTTP/1.1 200" <> _} = :gen_tcp.recv(send_one.(100), 0, 2_000)
+    # Whoever waits comes in as soon as another one has ended.
+    together(sockets, fn s ->
+      :ok = :gen_tcp.send(s, :binary.copy("x", 500_000))
+      assert {:ok, "HTTP/1.1 200" <> _} = :gen_tcp.recv(s, 0, 5_000)
+    end)
+  end
+
+  # Nobody knows which of them have a place. Whoever waits for one gets it only when these go
+  # on, so one after another they could wait for each other.
+  defp together(sockets, work) do
+    sockets |> Enum.map(&Task.async(fn -> work.(&1) end)) |> Task.await_many(30_000)
+  end
+
+  test "a person outside learns in their language why no document opens", ctx do
+    File.touch!(Path.join(ctx.bin, "stuck"))
+    start_supervised!({Office, ctx.opts})
+    wait_for(fn -> match?({:failed, _}, Office.status()) end)
+    port = gate()
+    own = fn -> Drive.grant(ctx.drive, "f1", "1000000000001", external: true) end
+
+    for {cap, lang, text} <- [
+          {own.(), "ru", "Документы сейчас не открываются"},
+          {own.(), "en", "Documents do not open at the moment"},
+          {String.duplicate("z", 43), "ru", "Вернитесь в папку"},
+          {String.duplicate("z", 43), "de", "Gehen Sie zum Ordner zurück"}
+        ] do
+      body = "cap=" <> cap
+
+      s =
+        knock(
+          port,
+          [
+            "POST /start HTTP/1.1",
+            "Origin: https://site.test",
+            "Accept-Language: #{lang}",
+            "Content-Length: #{byte_size(body)}",
+            "Connection: close"
+          ],
+          body
+        )
+
+      answer = rest(s)
+      assert {answer, answer =~ "HTTP/1.1 403" and answer =~ text} == {answer, true}
+    end
+  end
+
+  defp rest(s, got \\ "") do
+    case :gen_tcp.recv(s, 0, 5_000) do
+      {:ok, more} -> rest(s, got <> more)
+      _ -> got
+    end
+  end
+
+  test "a connection that waits outside holds nothing of its last long request", ctx do
+    up(ctx)
+    port = gate()
+    p = guest(ctx)
+    put(ctx, "/doc/#{p.key}/c/", {200, [], "ok"})
+    size = 2_000_000
+    memory()
+    before = :erlang.memory(:binary)
+
+    for _ <- 1..10 do
+      s =
+        knock(
+          port,
+          [
+            "POST /doc/#{p.key}/c/ HTTP/1.1",
+            "Origin: https://docs.test",
+            "Cookie: __Host-PerimetrDocs=#{p.sid}",
+            "Content-Length: #{size}"
+          ],
+          :binary.copy("x", size)
+        )
+
+      assert {:ok, "HTTP/1.1 200" <> _} = :gen_tcp.recv(s, 0, 3_000)
+      # The engine of the tests sends all that it gets.
+      assert_receive {:engine, "POST", _, _, <<_::binary-size(^size)>>}
+    end
+
+    Process.sleep(300)
+    # What the test has sent itself does not count.
+    :erlang.garbage_collect()
+    # It was over 40 MB when they kept it.
+    assert :erlang.memory(:binary) - before < 10_000_000
+  end
+
+  test "slow readers of files that the store has dropped hold no more than is counted", ctx do
+    up(ctx)
+    # The system takes little of an answer that nobody reads.
+    port = gate(sndbuf: 32_768)
+    p = guest(ctx)
+    {:ok, engine} = Engine.current()
+    path = fn n -> @prefix <> "/web-apps/apps/x/#{n}.png" end
+
+    picture = fn size ->
+      type = [{"content-type", "image/png"}, {"cache-control", @public}]
+      {200, type, :crypto.strong_rand_bytes(size)}
+    end
+
+    for n <- 1..30, do: put(ctx, path.(n), picture.(500_000))
+
+    ask = fn n ->
+      lines = ["GET #{path.(n)} HTTP/1.1", "Cookie: __Host-PerimetrDocs=#{p.sid}"]
+      knock(port, lines, "", recbuf: 32_768)
+    end
+
+    before = memory()
+    slow = for n <- 1..30, do: ask.(n)
+    Process.sleep(1_500)
+    # As if others had asked for many other files meanwhile.
+    :ets.delete_all_objects(Assets)
+    more = held(before)
+    # Those that wait have asked again meanwhile, and the store has a limit of its own.
+    stored = for {{_, _, _}, file} <- :ets.tab2list(Assets), do: byte_size(file.body)
+    assert more - Enum.sum(stored) < 15 * 500_000
+    # When some have gone, the others get their file whole.
+    {gone, left} = Enum.split(slow, 15)
+    Enum.each(gone, &:gen_tcp.close/1)
+
+    together(left, fn s ->
+      assert {:ok, first} = :gen_tcp.recv(s, 0, 5_000)
+      [head, start] = :binary.split(first, "\r\n\r\n")
+      assert head =~ "HTTP/1.1 200"
+      assert {:ok, _} = :gen_tcp.recv(s, 500_000 - byte_size(start), 5_000)
+      :gen_tcp.close(s)
+    end)
+
+    assert {:ok, _, _, _, _} = Assets.read(engine, path.(30), true)
+  end
+
+  test "a long answer of the engine passes in parts and is never cut in silence", ctx do
+    up(ctx)
+    port = gate()
+    p = guest(ctx)
+    size = 60_000_000
+    path = "/cache/files/data/#{p.key}/Editor.bin"
+    data = :crypto.strong_rand_bytes(1_000_000)
+
+    long = fn parts ->
+      fn conn, _ ->
+        conn =
+          conn
+          |> Plug.Conn.put_resp_header("content-length", to_string(size))
+          |> Plug.Conn.put_resp_header("content-type", "application/octet-stream")
+          |> Plug.Conn.send_chunked(200)
+
+        for _ <- 1..parts, do: {:ok, _} = Plug.Conn.chunk(conn, data)
+        if parts < 60, do: exit(:shutdown), else: conn
+      end
+    end
+
+    ask = fn ->
+      knock(port, [
+        "GET #{path} HTTP/1.1",
+        "Cookie: __Host-PerimetrDocs=#{p.sid}",
+        "Connection: close"
+      ])
+    end
+
+    put(ctx, path, long.(60))
+    before = memory()
+    slow = for _ <- 1..4, do: ask.()
+    # Four times 60 MB, and nobody reads.
+    assert held(before) < 20_000_000
+    for s <- slow, do: :gen_tcp.close(s)
+
+    whole = answer(tcp_all(ask.(), []))
+    assert {whole.status, header(whole, "content-length")} == {200, [to_string(size)]}
+    assert whole.body == :binary.copy(data, 60)
+
+    put(ctx, path, long.(5))
+    cut = answer(tcp_all(ask.(), []))
+    assert byte_size(cut.body) < size
+    refute cut.body =~ "HTTP/1.1"
+
+    # A right that is taken away ends it on the way.
+    put(ctx, path, long.(60))
+    s = ask.()
+    {:ok, first} = :gen_tcp.recv(s, 1_000_000, 5_000)
+    Drive.revoke(ctx.drive, p.cap)
+    assert byte_size(tcp_all(s, [first])) < div(size, 2)
+  end
+
+  test "a browser that leaves is no error in the log, and a real error is one", ctx do
+    up(ctx)
+    port = gate(sndbuf: 32_768)
+    p = guest(ctx)
+    file = @prefix <> "/web-apps/apps/x/1.png"
+    type = [{"content-type", "image/png"}, {"cache-control", @public}]
+    put(ctx, file, {200, type, :crypto.strong_rand_bytes(500_000)})
+    # The engine of the tests writes nothing when it is left itself.
+    long = "/cache/files/data/#{p.key}/Editor.bin"
+    data = :crypto.strong_rand_bytes(1_000_000)
+
+    put(ctx, long, fn conn, _ ->
+      Enum.reduce_while(1..40, Plug.Conn.send_chunked(conn, 200), fn _, conn ->
+        case Plug.Conn.chunk(conn, data) do
+          {:ok, conn} -> {:cont, conn}
+          _ -> {:halt, conn}
+        end
+      end)
+    end)
+
+    ask = fn path ->
+      lines = ["GET #{path} HTTP/1.1", "Cookie: __Host-PerimetrDocs=#{p.sid}"]
+      s = knock(port, lines, "", recbuf: 32_768)
+      {:ok, answer} = :gen_tcp.recv(s, 0, 5_000)
+      :gen_tcp.close(s)
+      answer
+    end
+
+    # Of the web server too: it writes about what we leave to it.
+    errors = fn log -> for line <- String.split(log, "\n"), line =~ "[error]", do: line end
+
+    for path <- [file, long] do
+      left =
+        capture_log(fn ->
+          assert ask.(path) =~ "HTTP/1.1 200"
+          Process.sleep(1_000)
+        end)
+
+      assert {path, errors.(left)} == {path, []}
+    end
+
+    broken =
+      capture_log(fn ->
+        stop_supervised!(Places)
+        assert ask.(file) =~ "HTTP/1.1 403"
+      end)
+
+    assert [line] = errors.(broken)
+    assert line =~ "Docs: request failed: exit"
+  end
+
+  defp tcp_all(s, data) do
+    case :gen_tcp.recv(s, 0, 5_000) do
+      {:ok, more} -> tcp_all(s, [data | more])
+      _ -> IO.iodata_to_binary(data)
+    end
+  end
+
   ## The service
 
   test "a stop does not wait for idle browsers", ctx do
@@ -1439,7 +2189,7 @@ defmodule PerimetrCloud.OfficeTest do
     assert Drive.get(ctx.drive, "f1").data == docx("last")
     assert Pending.inventory(ctx.state) == []
     assert Office.status() == :starting
-    assert Rooms.start(p.cap) == {:error, :unavailable}
+    assert Rooms.start(p.cap, false) == {:error, :unavailable}
   end
 
   test "an export that comes while the engine stops still counts", ctx do

@@ -99,6 +99,19 @@ defmodule PerimetrBase.Locale do
 
   def destination("/manage", _), do: "/manage"
 
+  def destination(path, _) when path in ["/clients", "/clients/folders"], do: path
+
+  def destination("/clients/journal", params),
+    do:
+      with_params("/clients/journal", params, [
+        {"client", @id},
+        {"before", ~r/\A\d{1,12}-\d{1,18}\z/}
+      ])
+
+  def destination("/clients/" <> id = path, _) do
+    if Regex.match?(@id, id), do: path, else: "/"
+  end
+
   def destination("/employees/new", params),
     do: with_params("/employees/new", params, [{"department_id", @id}])
 
@@ -124,6 +137,19 @@ defmodule PerimetrBase.Locale do
           [{"after", ~r/\A[0-9]{1,10}\z/}, {"all", ~r/\A1\z/}],
           "&"
         ),
+      else: "/drive"
+  end
+
+  def destination("/drive/clients", _), do: "/drive/clients"
+
+  def destination("/drive/person", %{"id" => id}) when is_binary(id) do
+    if Regex.match?(@id, id), do: "/drive/person?id=" <> id, else: "/drive"
+  end
+
+  def destination("/drive/" <> page, %{"id" => id} = params)
+      when page in ["access", "move"] and is_binary(id) do
+    if Regex.match?(@node, id),
+      do: with_params("/drive/#{page}?id=" <> id, params, [{"to", @node}], "&"),
       else: "/drive"
   end
 

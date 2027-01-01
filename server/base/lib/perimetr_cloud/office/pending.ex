@@ -39,10 +39,56 @@ defmodule PerimetrCloud.Office.Pending do
     :ok
   end
 
-  @doc "Unresolved exports in the order of their names."
+  @doc "Unresolved exports, the oldest first."
   def inventory(state) do
     dir = dir(state)
-    for name <- names(dir), String.ends_with?(name, ".pending"), do: Path.join(dir, name)
+
+    for(name <- names(dir), String.ends_with?(name, ".pending"), do: Path.join(dir, name))
+    |> Enum.sort_by(&{written(&1), &1})
+  end
+
+  # Another room may have settled it since.
+  defp written(path) do
+    case File.lstat(path, time: :posix) do
+      {:ok, %{mtime: time}} -> time
+      _ -> 0
+    end
+  end
+
+  @doc """
+  Whether a record may stay for longer. Every save needs a place here for a moment, so what
+  waits for something gets half of the space at most, and one client half of that.
+  """
+  def roomy?(state, clients) do
+    used(dir(state)) * 2 <= @limit and
+      Enum.all?(clients, fn client ->
+        sizes =
+          for %{size: size, meta: %{"clients" => all}} <- heads(state), client in all, do: size
+
+        Enum.sum(sizes) * 4 <= @limit
+      end)
+  end
+
+  @doc "Every record without its file: the path, what it says, the size and when it was written."
+  def heads(state) do
+    for path <- inventory(state), {:ok, meta, size} <- [head(state, path)] do
+      %{path: path, meta: meta, size: size, written: written(path)}
+    end
+  end
+
+  defp head(state, path) do
+    with {:ok, file} <- :file.open(path, [:read, :raw, :binary]) do
+      try do
+        with {:ok, start} <- :file.read(file, @header),
+             [line, _] <- :binary.split(start, "\n"),
+             {:ok, meta} <- signed(state, line),
+             {:ok, size} <- :file.position(file, :eof),
+             do: {:ok, meta, size},
+             else: (_ -> :error)
+      after
+        :file.close(file)
+      end
+    end
   end
 
   @doc "Blocks of cut exports that only the Python version wrote. They stay untouched."
@@ -57,9 +103,7 @@ defmodule PerimetrCloud.Office.Pending do
 
     with [line, raw] <- :binary.split(Files.read!(path, @output + @header), "\n"),
          true <- byte_size(line) < @header and byte_size(raw) in 1..@output,
-         [signature, body] <- :binary.split(line, " "),
-         true <- Plug.Crypto.secure_compare(signature, sign(state, body)),
-         {:ok, %{"format" => 1} = meta} <- Jason.decode(body),
+         {:ok, meta} <- signed(state, line),
          true <- meta["digest"] == Files.sha256(raw) do
       {:ok, meta, raw}
     else
@@ -69,11 +113,20 @@ defmodule PerimetrCloud.Office.Pending do
     _ in [Refused, File.Error, MatchError] -> :error
   end
 
+  defp signed(state, line) do
+    with [signature, body] <- :binary.split(line, " "),
+         true <- Plug.Crypto.secure_compare(signature, sign(state, body)),
+         {:ok, %{"format" => 1} = meta} <- Jason.decode(body),
+         do: {:ok, meta},
+         else: (_ -> :error)
+  end
+
   @doc """
   Stores an export durably and returns `{:ok, path}`.
 
   `export` has the file, version, type, original name, the accounts of all
-  authors and the one who submitted it. The same edits always get the same file.
+  authors and the one who submitted it, and the numbers of the clients that some of
+  them belong to. The same edits always get the same file.
   A record that names an upload is replaced only by the same upload, or if
   `not_sent` proves that its own upload was never finished.
   """
@@ -100,6 +153,10 @@ defmodule PerimetrCloud.Office.Pending do
       "original_name" => export.name,
       "digest" => Files.sha256(payload)
     }
+
+    # An earlier release does not look at this, and never wrote it.
+    clients = Enum.sort(export[:clients] || [])
+    meta = if clients == [], do: meta, else: Map.put(meta, "clients", clients)
 
     path = Path.join(dir, name(state, meta, parts) <> ".pending")
 
@@ -171,12 +228,15 @@ defmodule PerimetrCloud.Office.Pending do
   end
 
   defp room(dir, path, size) do
-    used =
-      for name <- names(dir), file = Path.join(dir, name), file != path, reduce: 0 do
-        sum -> sum + File.lstat!(file).size
-      end
+    if used(dir, path) + size > @limit or free(dir) < size + @reserve,
+      do: {:error, :enospc},
+      else: :ok
+  end
 
-    if used + size > @limit or free(dir) < size + @reserve, do: {:error, :enospc}, else: :ok
+  defp used(dir, except \\ nil) do
+    for name <- names(dir), file = Path.join(dir, name), file != except, reduce: 0 do
+      sum -> sum + File.lstat!(file).size
+    end
   end
 
   @doc "Free bytes for this user in the file system of a folder."

@@ -402,7 +402,14 @@ defmodule DriveQA.DataPlane do
 
         # The folders fill up after the upload began.
         [first, second, third] = for _ <- 1..3, do: stage.()
+        {:ok, now} = D.stat(d, @owner, old.id)
+        format = {:beside, now, "md"}
+        {:ok, %{id: other}} = D.begin_upload(d, @owner, format, 3, :fresh)
+        {:ok, 3} = D.chunk(d, @owner, other, 0, "new")
         :ok = fill(d, deep.id, 1999)
+        # A file of a new format is made to be found there, so it goes nowhere else.
+        assert {:error, :too_many} = D.publish(d, @owner, format, 3, other)
+        assert {:error, :too_many} = D.begin_upload(d, @owner, format, 3, :fresh)
         assert {:ok, %{parent_id: ^f, version: 1}} = D.publish(d, @owner, t, 3, first)
         :ok = fill(d, f, 1997)
         assert {:ok, %{parent_id: ^r, id: copy}} = D.publish(d, @owner, t, 3, second)

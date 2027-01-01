@@ -189,6 +189,41 @@ defmodule PerimetrCloud.CarryTest do
     assert_raise Refused, ~r/newer data/, fn -> export(c, c.state) end
   end
 
+  test "the words for the search stay behind: the new computer reads the documents itself", c do
+    sql(c.state, fn q ->
+      q.("CREATE SCHEMA base_pilot_search", [])
+      q.("CREATE TABLE base_pilot_search.texts (body text, words tsvector)", [])
+      q.("CREATE INDEX texts_by_word ON base_pilot_search.texts USING gin (words)", [])
+
+      q.("INSERT INTO base_pilot_search.texts VALUES ('secret words', 'secret')", [])
+    end)
+
+    assert {:ok, _} = export(c, c.state, finished: true)
+    state = import!(c, "other")
+    assert sql(state, & &1.("SELECT count(*) FROM base_pilot_search.texts", [])) == [[0]]
+    assert documents(state) == documents(c.state)
+  end
+
+  test "the rights of people from outside come along, and the service can go on with them", c do
+    sql(c.state, fn q ->
+      q.("SET ROLE #{@database}", [])
+      q.("CREATE SCHEMA #{PerimetrDrive.Guests.schema()}", [])
+      for part <- String.split(PerimetrDrive.Guests.ddl(), ";"), do: q.(part, [])
+
+      q.("INSERT INTO perimetr_drive_guests.rights VALUES ('w', '7', $1, 'read')", [@small])
+    end)
+
+    assert {:ok, _} = export(c, c.state, finished: true)
+
+    sql(import!(c, "other"), fn q ->
+      q.("SET ROLE #{@database}", [])
+      rights = "SELECT * FROM perimetr_drive_guests.rights"
+      assert q.(rights, []) == [["w", "7", @small, "read"]]
+      q.("DELETE FROM perimetr_drive_guests.rights", [])
+      assert q.(rights, []) == []
+    end)
+  end
+
   test "without the mark of a clean stop the data is taken only on request", c do
     {:ok, _} = export(c, c.state)
     assert_raise Refused, ~r/not finished/, fn -> import!(c, "two") end

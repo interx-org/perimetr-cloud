@@ -6,6 +6,9 @@ defmodule PerimetrBase.HTML do
   @script Path.expand("../../priv/save.js", __DIR__)
   @external_resource @script
   @js File.read!(@script)
+  @upload_path Path.expand("../../priv/upload.js", __DIR__)
+  @external_resource @upload_path
+  @upload File.read!(@upload_path)
   @client (for app <- [:phoenix, :phoenix_live_view], into: "" do
              File.read!(Application.app_dir(app, "priv/static/#{app}.min.js")) <> "\n;\n"
            end)
@@ -34,6 +37,8 @@ defmodule PerimetrBase.HTML do
     end
   end
 
+  @success ~w(saved ready deleted folder_given right_gone)
+
   def message(key) when is_binary(key) do
     if I18n.known?("notice." <> key), do: t("notice." <> key), else: ""
   end
@@ -50,8 +55,14 @@ defmodule PerimetrBase.HTML do
 
   def render(view, data, user, org, csrf, nonce, notice, return_to) do
     token = if view == :live, do: Plug.CSRFProtection.get_csrf_token(), else: ""
-    message = message(notice)
-    kind = if notice in ["saved", "ready", "deleted"], do: "success", else: "error"
+
+    # A notice with a value in it comes as the kind and the text.
+    {kind, message} =
+      case notice do
+        {_, _} -> notice
+        name when name in @success -> {"success", message(name)}
+        name -> {"error", message(name)}
+      end
 
     """
     <!doctype html>
@@ -65,7 +76,7 @@ defmodule PerimetrBase.HTML do
     <aside class="notice" data-kind="#{kind}" #{attr("hidden", message == "")}>
     <span role="status" aria-atomic="true">#{h(message)}</span>
     <button type="button" aria-label="#{ht("notice.close")}" hidden>×</button></aside>
-    <script nonce="#{h(nonce)}">#{if view == :live, do: @client}#{@js}</script></body></html>
+    <script nonce="#{h(nonce)}">#{if view == :live, do: @client}#{@js}#{if user["role"] == "employee", do: @upload}</script></body></html>
     """
   end
 
@@ -95,10 +106,22 @@ defmodule PerimetrBase.HTML do
 
   defp nav(nil, _), do: ""
 
+  # People of clients have only their files.
+  defp nav(%{"role" => "client", "name" => name}, csrf) do
+    """
+    <nav><a href="/">#{ht("guest.files")}</a><span class="who"><bdi>#{h(name)}</bdi></span>
+    #{form("/logout", csrf, "", ht("nav.logout"), "plain")}</nav>
+    """
+  end
+
   defp nav(user, csrf) do
+    clients =
+      if PerimetrBase.Gate.drive?(), do: ~s(<a href="/clients">#{ht("clients.title")}</a>)
+
     admin =
       if user["role"] == "owner",
-        do: ~s(<a href="/manage">#{ht("nav.manage")}</a><a href="/audit">#{ht("nav.audit")}</a>),
+        do:
+          ~s(<a href="/manage">#{ht("nav.manage")}</a>#{clients}<a href="/audit">#{ht("nav.audit")}</a>),
         else: ""
 
     computers =
@@ -176,6 +199,8 @@ defmodule PerimetrBase.HTML do
     """
   end
 
+  defp content(:clients, page, _, csrf), do: PerimetrBase.ClientsWeb.content(page, csrf)
+
   defp content(:password, _, _, csrf) do
     fields = password("current_password", t("password.current"), "current-password") <> password()
 
@@ -203,7 +228,7 @@ defmodule PerimetrBase.HTML do
     """
   end
 
-  defp content(view, content, _, _) when view in [:live, :editor], do: content
+  defp content(view, content, _, _) when view in [:live, :editor, :retry], do: content
 
   defp content(:audit, rows, _, _) do
     events =
@@ -221,7 +246,7 @@ defmodule PerimetrBase.HTML do
     """
   end
 
-  defp time(seconds),
+  def time(seconds),
     do: seconds |> DateTime.from_unix!() |> Calendar.strftime("%Y-%m-%d %H:%M UTC")
 
   defp card(person) do
@@ -250,12 +275,12 @@ defmodule PerimetrBase.HTML do
     ~s(<div class="contact"><span>#{label}</span><a href="#{protocol}:#{h(target)}">#{h(value)}</a></div>)
   end
 
-  defp h(value), do: value |> Phoenix.HTML.html_escape() |> Phoenix.HTML.safe_to_string()
+  def h(value), do: value |> Phoenix.HTML.html_escape() |> Phoenix.HTML.safe_to_string()
   defp attr(text, true), do: text
   defp attr(_, _), do: ""
   defp login_hint, do: "<span>#{ht("login.format")}</span>"
 
-  defp form(path, csrf, fields, label, class) do
+  def form(path, csrf, fields, label, class) do
     """
     <form method="post" action="#{path}" class="#{class}">
     <input type="hidden" name="_csrf_token" value="#{h(csrf)}">
@@ -265,14 +290,18 @@ defmodule PerimetrBase.HTML do
 
   defp required(key, label, value \\ ""), do: input(key, label, value, "required")
 
-  defp input(key, label, value, opts) do
+  def input(key, label, value, opts) do
     ~s(<label>#{label}<input name="#{key}" value="#{h(value)}" #{opts}></label>)
   end
 
-  defp password(key \\ "password", label \\ t("password.new"), autocomplete \\ "new-password") do
+  # How long a password must be matters only to whoever makes one.
+  def password(key \\ "password", label \\ t("password.new"), autocomplete \\ "new-password") do
     input(
       key,
-      ht("password.minimum", %{"label" => label}),
+      if(autocomplete == "new-password",
+        do: ht("password.minimum", %{"label" => label}),
+        else: h(label)
+      ),
       "",
       ~s(type="password" required minlength="12" autocomplete="#{autocomplete}")
     )

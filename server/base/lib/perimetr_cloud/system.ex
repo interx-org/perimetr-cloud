@@ -294,11 +294,22 @@ defmodule PerimetrCloud.System do
       {:ok, socket} ->
         :gen_tcp.close(socket)
 
+      {:error, :eaddrnotavail} ->
+        raise Refused,
+              "this server no longer has the address #{address}; " <>
+                "to move it to the new address, run: " <> address_tool()
+
       {:error, reason} ->
         raise Refused,
               "port #{port} on #{address} is not available (#{:inet.format_error(reason)}); " <>
                 "see: " <> port_tool()
     end
+  end
+
+  defp address_tool do
+    if Files.windows?(),
+      do: "perimetr-control.exe address <new IP>",
+      else: "perimetr address <new IP>"
   end
 
   defp port_tool do

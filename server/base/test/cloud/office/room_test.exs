@@ -27,7 +27,10 @@ defmodule PerimetrCloud.Office.RoomTest do
 
   ## Tools
 
-  defp room(ctx, file \\ "f1") do
+  # The tests open one file, which may be another one than usual.
+  defp room(ctx, file \\ nil) do
+    file = file || ctx[:doc] || "f1"
+
     case Registry.lookup(@registry, {:file, file}) do
       [{pid, _}] ->
         pid
@@ -66,7 +69,7 @@ defmodule PerimetrCloud.Office.RoomTest do
   end
 
   # The file process answers all earlier messages first.
-  defp sync(ctx, file \\ "f1"), do: :sys.get_state(room(ctx, file))
+  defp sync(ctx), do: :sys.get_state(room(ctx))
   defp advance(ctx, ms), do: :atomics.add(ctx.clock, 1, ms)
   defp now(ctx), do: :atomics.get(ctx.clock, 1)
   defp ask(ctx, request), do: GenServer.call(room(ctx), request)
@@ -77,10 +80,19 @@ defmodule PerimetrCloud.Office.RoomTest do
     sync(ctx)
   end
 
+  # As when the service is killed: only what is on the disk stays.
+  defp kill(ctx) do
+    pid = room(ctx)
+    ref = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^ref, _, _, _}
+    Process.sleep(20)
+  end
+
   defp start(ctx, cap), do: ask(ctx, {:start, cap})
 
   defp open(ctx, user, opts \\ []) do
-    cap = Drive.grant(ctx.drive, "f1", user, opts)
+    cap = Drive.grant(ctx.drive, ctx[:doc] || "f1", user, opts)
     {:ok, sid, config} = start(ctx, cap)
     ask(ctx, {:socket, config.key, ctx.me})
 
@@ -594,6 +606,54 @@ defmodule PerimetrCloud.Office.RoomTest do
     assert notice(ctx, a) == "saved"
   end
 
+  test "who has only looked on is no author of the save", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "1000000000001", external: false)
+
+    silent = fn op ->
+      ctx.drive |> Drive.calls(op) |> List.last() |> elem(1) |> Map.get(:silent)
+    end
+
+    save = fn who, text ->
+      tick(ctx, 3_000)
+      assert export(ctx, who, docx(text), nonce: asked(a)) == :ok
+      silent.(:finish)
+    end
+
+    change(ctx, a)
+    assert save.(a, "one") == true
+    change(ctx, b)
+    # The engine may name the other one.
+    assert save.(a, "two") == nil
+    change(ctx, a)
+    change(ctx, b)
+    assert save.(b, "three") == nil
+    change(ctx, b)
+    assert save.(b, "four") == true
+
+    # The answer was lost, and the second try says the same, whatever happens meanwhile.
+    change(ctx, a)
+    Drive.next(ctx.drive, :finish, {:error, :unavailable})
+    Drive.next(ctx.drive, :outcome, {:error, :unavailable})
+    tick(ctx, 3_000)
+    assert export(ctx, a, docx("five"), nonce: asked(a)) == :error
+    change(ctx, b)
+    tick(ctx, 5_000, :sweep)
+    assert content(ctx) == docx("five")
+    assert silent.(:finish) == true
+
+    # A copy is told in the same way.
+    tick(ctx, 60_000)
+    assert export(ctx, b, docx("six"), nonce: asked(a)) == :ok
+    Drive.replace(ctx.drive, "f1", docx("outside"))
+    change(ctx, b)
+    assert export(ctx, b, docx("seven")) == :ok
+    assert silent.(:recovery_finish) == true
+    change(ctx, a)
+    assert export(ctx, b, docx("eight")) == :ok
+    assert silent.(:recovery_finish) == nil
+  end
+
   ## Publication
 
   test "a large file is published in blocks, other requests go on meanwhile", ctx do
@@ -790,6 +850,268 @@ defmodule PerimetrCloud.Office.RoomTest do
     assert pending(ctx) == []
   end
 
+  # What waits on the server for its copy.
+  defp waiting(ctx) do
+    for path <- pending(ctx),
+        {:ok, meta, data} = Pending.read(ctx.dir, path),
+        do: {meta["authors"], data}
+  end
+
+  test "without room for one more copy the last work waits on the server, and only that", ctx do
+    p = open(ctx, "7")
+    Drive.replace(ctx.drive, "f1", docx("outside"))
+    full = {:error, :too_many_copies}
+
+    # Refused at the start or at the end of the transfer.
+    for {step, text} <- [
+          {:recovery_begin, "one"},
+          {:recovery_finish, "two"},
+          {:recovery_begin, "two"}
+        ] do
+      change(ctx, p)
+      Drive.next(ctx.drive, step, full)
+      tick(ctx, 3_000)
+      # The engine and the page may rely on it.
+      assert export(ctx, p, docx(text), nonce: asked(p)) == :ok
+      assert waiting(ctx) == [{["7"], docx(text)}]
+      assert notice(ctx, p) == "copies"
+      # Nobody else takes it while the document is open, see DriveWaiting.
+      assert ask(ctx, :held) == pending(ctx)
+    end
+
+    # What is typed after that is not there yet.
+    change(ctx, p)
+    assert notice(ctx, p) == "saving"
+    Drive.next(ctx.drive, :recovery_begin, full)
+    tick(ctx, 3_000)
+    assert export(ctx, p, docx("three"), nonce: asked(p)) == :ok
+    assert notice(ctx, p) == "copies"
+
+    # Somebody made room. Nobody has to type anything for it.
+    tick(ctx, 5_000, :sweep)
+    assert Drive.copies(ctx.drive) == []
+    tick(ctx, 30_000, :sweep)
+    assert [%{data: data, user: "7", version: 1}] = Drive.copies(ctx.drive)
+    assert data == docx("three")
+    assert {waiting(ctx), notice(ctx, p)} == {[], "copy"}
+    # The engine sends the same once more in the end, which makes no second one.
+    assert export(ctx, p, docx("three"), status: 2) == :ok
+    assert length(Drive.copies(ctx.drive)) == 1
+    assert ask(ctx, :held) == []
+    assert content(ctx) == docx("outside")
+  end
+
+  test "the next export makes the copy too, and nothing waits any more", ctx do
+    p = open(ctx, "7")
+    change(ctx, p)
+    Drive.replace(ctx.drive, "f1", docx("outside"))
+    Drive.next(ctx.drive, :recovery_begin, {:error, :too_many_copies})
+    assert export(ctx, p, docx("one")) == :ok
+    change(ctx, p)
+    assert export(ctx, p, docx("one and two")) == :ok
+    assert [%{data: data}] = Drive.copies(ctx.drive)
+    assert data == docx("one and two")
+    assert {waiting(ctx), notice(ctx, p)} == {[], "copy"}
+  end
+
+  test "a tab that is closed without room for a copy loses nothing", ctx do
+    full = {:error, :too_many_copies}
+
+    # The engine sends the last words when nobody is there any more. The page has shown
+    # something before, or the person has closed it at once.
+    for {before, text} <- [{["one"], "one and last"}, {[], "only"}] do
+      ctx = Map.put(ctx, :doc, text)
+      Drive.file(ctx.drive, text, "Отчёт.docx", docx("start"))
+      p = open(ctx, "1000000000001", external: true)
+      change(ctx, p)
+      Drive.replace(ctx.drive, text, docx("outside"))
+      Drive.next(ctx.drive, :recovery_begin, List.duplicate(full, 5))
+      for part <- before, do: assert(export(ctx, p, docx(part)) == :ok)
+      assert export(ctx, p, docx(text), status: 2) == :ok
+      assert waiting(ctx) == [{["1000000000001"], docx(text)}]
+      assert the(ctx, p.key).closed
+
+      # Still no room: it waits further, and the work goes on beside it.
+      Drive.next(ctx.drive, :recovery_begin, [])
+      Drive.next(ctx.drive, :restart_begin, [full, full])
+      q = open(ctx, "1000000000001", external: true)
+      assert notice(ctx, q) == "copies"
+      change(ctx, q)
+      assert notice(ctx, q) == "saving"
+      tick(ctx, 3_000)
+      assert export(ctx, q, docx("outside and new"), nonce: asked(q)) == :ok
+      assert Drive.get(ctx.drive, text).data == docx("outside and new")
+      assert notice(ctx, q) == "copies"
+      assert [_] = waiting(ctx)
+
+      # An employee has made room.
+      for _ <- 1..2, do: tick(ctx, 30_000, :sweep)
+      assert waiting(ctx) == []
+      assert %{data: data, version: version} = List.last(Drive.copies(ctx.drive))
+      assert {data, version} == {docx(text), 1}
+      assert notice(ctx, q) == "copy"
+      ask(ctx, {:done, q.key})
+    end
+  end
+
+  test "a restart keeps all that waits, and each becomes a copy", ctx do
+    full = {:error, :too_many_copies}
+    old = crashed(ctx, "older")
+    File.touch!(old, System.os_time(:second) - 100)
+    crashed(ctx, "newer", version: 1)
+    both = crashed(ctx, "both", authors: ["7", "8"])
+    foreign = crashed(ctx, "foreign", file: "f2")
+    Drive.next(ctx.drive, :restart_begin, List.duplicate(full, 10))
+    p = open(ctx, "7")
+    # Nothing says that the newer one holds the work of the older one.
+    assert File.exists?(old)
+    assert {["7"], docx("newer")} in waiting(ctx)
+    assert File.exists?(both) and File.exists?(foreign)
+    assert notice(ctx, p) == "copies"
+
+    # The new work comes to a conflict as well and waits beside them.
+    change(ctx, p)
+    Drive.replace(ctx.drive, "f1", docx("outside"))
+    Drive.next(ctx.drive, :recovery_begin, List.duplicate(full, 10))
+    assert export(ctx, p, docx("newest")) == :ok
+    mine = for {["7"], data} <- waiting(ctx), data != docx("foreign"), do: data
+    assert Enum.sort(mine) == Enum.sort([docx("older"), docx("newer"), docx("newest")])
+    assert File.exists?(both) and File.exists?(foreign)
+
+    # The service stops hard. Everything is on the disk.
+    kill(ctx)
+    Drive.next(ctx.drive, :restart_begin, [])
+    # Of both records the page names the one that was tried last.
+    assert notice(ctx, open(ctx, "7")) in ["copy", "await_peer"]
+    # The oldest comes first, so the copies stand in the order of the work.
+    assert [%{data: first} | _] = copies = Drive.copies(ctx.drive)
+    assert first == docx("older")
+    made = for copy <- copies, do: copy.data
+    assert Enum.sort(made) == Enum.sort([docx("older"), docx("newer"), docx("newest")])
+    open(ctx, "8")
+    assert length(Drive.copies(ctx.drive)) == 4
+    assert pending(ctx) == [foreign]
+  end
+
+  test "two works of one person on different days both wait and both become copies", ctx do
+    full = List.duplicate({:error, :too_many_copies}, 20)
+    who = "1000000000001"
+    a = open(ctx, who, external: true)
+    change(ctx, a)
+    Drive.replace(ctx.drive, "f1", docx("employee 1"))
+    Drive.next(ctx.drive, :recovery_begin, full)
+    assert export(ctx, a, docx("monday, first save")) == :ok
+    change(ctx, a)
+    # Within one document the newer save holds all of the older one.
+    assert export(ctx, a, docx("monday"), status: 2) == :ok
+    assert waiting(ctx) == [{[who], docx("monday")}]
+
+    # The next day the file is opened again, without the work of the day before.
+    Drive.next(ctx.drive, :restart_begin, full)
+    b = open(ctx, who, external: true)
+    assert notice(ctx, b) == "copies"
+    change(ctx, b)
+    Drive.replace(ctx.drive, "f1", docx("employee 2"))
+    assert export(ctx, b, docx("tuesday"), status: 2) == :ok
+
+    assert Enum.sort(waiting(ctx)) ==
+             Enum.sort([{[who], docx("monday")}, {[who], docx("tuesday")}])
+
+    assert Drive.copies(ctx.drive) == []
+
+    # Somebody has made room.
+    for op <- [:recovery_begin, :restart_begin], do: Drive.next(ctx.drive, op, [])
+    c = open(ctx, who, external: true)
+    assert notice(ctx, c) == "copy"
+    made = for copy <- Drive.copies(ctx.drive), do: copy.data
+    assert Enum.sort(made) == Enum.sort([docx("monday"), docx("tuesday")])
+    assert pending(ctx) == []
+  end
+
+  test "no room for a copy after a conflict or an unknown finish loses nothing", ctx do
+    p = open(ctx, "7")
+    full = {:error, :too_many_copies}
+    Drive.next(ctx.drive, :finish, {:error, :conflict})
+    Drive.next(ctx.drive, :recovery_begin, full)
+    assert export(ctx, p, docx("one")) == :ok
+    assert {waiting(ctx), notice(ctx, p)} == {[{["7"], docx("one")}], "copies"}
+
+    # The file has moved on, so the next person gets a room of their own.
+    Drive.replace(ctx.drive, "f1", docx("outside"))
+    q = open(ctx, "8")
+    Drive.next(ctx.drive, :finish, {:error, :unavailable})
+    Drive.next(ctx.drive, :outcome, {:error, :unavailable})
+    assert export(ctx, q, docx("two")) == :error
+    assert length(pending(ctx)) == 2
+    Drive.replace(ctx.drive, "f1", docx("outside again"))
+    Drive.next(ctx.drive, :recovery_begin, [full, full])
+    tick(ctx, 5_000, :sweep)
+    assert notice(ctx, q) == "copies"
+    assert Enum.sort(waiting(ctx)) == Enum.sort([{["7"], docx("one")}, {["8"], docx("two")}])
+    assert Drive.copies(ctx.drive) == []
+    # Each of them gets their own in the end.
+    for _ <- 1..3, do: tick(ctx, 30_000, :sweep)
+    made = for copy <- Drive.copies(ctx.drive), do: {copy.user, copy.data}
+    assert Enum.sort(made) == Enum.sort([{"7", docx("one")}, {"8", docx("two")}])
+    assert pending(ctx) == []
+  end
+
+  test "what waits never takes the space that every save needs", ctx do
+    p = open(ctx, "1000000000001", external: true)
+    change(ctx, p)
+    Drive.replace(ctx.drive, "f1", docx("outside"))
+    Drive.next(ctx.drive, :recovery_begin, List.duplicate({:error, :too_many_copies}, 3))
+    # Half of the space for records is taken already.
+    other = Path.join(Pending.dir(ctx.dir), "big.incomplete")
+    File.mkdir_p!(Pending.dir(ctx.dir))
+    File.chmod!(Pending.dir(ctx.dir), 0o700)
+    {:ok, file} = :file.open(other, [:write, :raw])
+    {:ok, _} = :file.position(file, 1024 * 1_048_576)
+    :ok = :file.truncate(file)
+    :ok = :file.close(file)
+    tick(ctx, 3_000)
+    assert export(ctx, p, docx("one"), nonce: asked(p)) == :error
+    assert {pending(ctx), notice(ctx, p)} == {[], "full"}
+    File.rm!(other)
+    tick(ctx, 60_000)
+    assert export(ctx, p, docx("one"), nonce: asked(p)) == :ok
+    assert {waiting(ctx), notice(ctx, p)} == {[{["1000000000001"], docx("one")}], "copies"}
+  end
+
+  test "the work of one client that waits leaves room for that of another", ctx do
+    full = List.duplicate({:error, :too_many_copies}, 20)
+    a = open(ctx, "1000000000001", external: true, client: 1)
+    change(ctx, a)
+    Drive.replace(ctx.drive, "f1", docx("outside"))
+    Drive.next(ctx.drive, :recovery_begin, full)
+    assert export(ctx, a, docx("one"), status: 2) == :ok
+    assert [large] = pending(ctx)
+    assert {:ok, %{"clients" => [1]}, _} = Pending.read(ctx.dir, large)
+    # A quarter of all the space, which is half of what may wait. Only the size grows here.
+    {:ok, file} = :file.open(large, [:read, :write, :raw])
+    {:ok, _} = :file.position(file, 512 * 1_048_576)
+    :ok = :file.truncate(file)
+    :ok = :file.close(file)
+
+    for {who, client, result, told} <- [
+          {"1000000000002", 1, :error, "full"},
+          {"1000000000003", 2, :ok, "copies"}
+        ] do
+      p = open(ctx, who, external: true, client: client)
+      change(ctx, p)
+      Drive.replace(ctx.drive, "f1", docx("outside of " <> who))
+      Drive.next(ctx.drive, :recovery_begin, full)
+      tick(ctx, 3_000)
+      assert export(ctx, p, docx("of " <> who), nonce: asked(p)) == result
+      assert notice(ctx, p) == told
+      ask(ctx, {:done, p.key})
+    end
+
+    # What waits is never thrown away to make room.
+    assert File.exists?(large)
+    assert length(pending(ctx)) == 2
+  end
+
   test "a copy that fails stays private and is made by the next export", ctx do
     p = open(ctx, "7")
     Drive.replace(ctx.drive, "f1", docx("outside"))
@@ -812,6 +1134,38 @@ defmodule PerimetrCloud.Office.RoomTest do
   end
 
   ## Lost rights
+
+  test "whoever gets the right back finds their last work at once", ctx do
+    who = "1000000000001"
+    full = {:error, :too_many_copies}
+
+    # The work waited already, or is only kept because the right was gone.
+    for {waits, n} <- [{true, 1}, {false, 2}] do
+      a = open(ctx, who, external: true)
+      change(ctx, a)
+      Drive.replace(ctx.drive, "f1", docx("outside #{n}"))
+
+      if waits do
+        Drive.next(ctx.drive, :recovery_begin, full)
+        assert export(ctx, a, docx("work #{n}")) == :ok
+        change(ctx, a)
+      end
+
+      Drive.revoke(ctx.drive, a.cap)
+      assert notice(ctx, a) == "denied"
+      # The page is closed, and the engine ends the document with the last work.
+      assert export(ctx, a, docx("last #{n}"), status: 2) == :error
+      assert docx("last #{n}") in for({_, data} <- waiting(ctx), do: data)
+      # It may say so again.
+      assert export(ctx, a, docx("last #{n}"), status: 2) == :error
+
+      b = open(ctx, who, external: true)
+      assert notice(ctx, b) == "copy"
+      assert waiting(ctx) == []
+      assert docx("last #{n}") in for(copy <- Drive.copies(ctx.drive), do: copy.data)
+      ask(ctx, {:done, b.key})
+    end
+  end
 
   test "an export after revocation is only kept", ctx do
     p = open(ctx, "7")
@@ -869,12 +1223,354 @@ defmodule PerimetrCloud.Office.RoomTest do
   test "an export of two after one lost the rights is kept with both names", ctx do
     a = open(ctx, "7")
     b = open(ctx, "8")
+    change(ctx, a)
+    change(ctx, b)
     Drive.revoke(ctx.drive, a.cap)
     assert export(ctx, b, docx("both")) == :error
     assert export(ctx, b, docx("both"), status: 2) == :error
     assert version(ctx) == 1
     [path] = pending(ctx)
     assert {:ok, %{"authors" => ["7", "8"], "submitter" => "8"}, _} = Pending.read(ctx.dir, path)
+    assert Drive.copies(ctx.drive) == []
+    assert Drive.live(ctx.drive) == []
+  end
+
+  test "who keeps the right gets a copy of their own work, without the one who lost it", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    change(ctx, b)
+    Drive.revoke(ctx.drive, a.cap)
+    assert export(ctx, b, docx("mine")) == :ok
+    assert [%{user: "8", peer: nil, version: 1, data: data}] = Drive.copies(ctx.drive)
+    assert data == docx("mine")
+    assert {version(ctx), pending(ctx)} == {1, []}
+    assert notice(ctx, b) == "denied"
+
+    # The engine ends the document later, and names whom it likes. The same is not saved twice.
+    assert export(ctx, a, docx("mine", time: 4)) == :ok
+    assert length(Drive.copies(ctx.drive)) == 1
+    assert Drive.live(ctx.drive) == [b.cap]
+    assert export(ctx, a, docx("mine and more"), status: 2) == :ok
+    assert [_, %{user: "8", peer: nil, data: data}] = Drive.copies(ctx.drive)
+    assert data == docx("mine and more")
+    assert {version(ctx), pending(ctx), Drive.live(ctx.drive)} == {1, [], []}
+    c = open(ctx, "8")
+    assert notice(ctx, c) == "live"
+  end
+
+  test "without room for a copy only the last work of who stays waits on the server", ctx do
+    Drive.show(ctx.drive, "f1")
+    a = open(ctx, "7")
+    b = open(ctx, "1000000000001", external: true)
+    change(ctx, b)
+    Drive.revoke(ctx.drive, a.cap)
+    full = {:error, :too_many_copies}
+    Drive.next(ctx.drive, :restart_begin, [full, full, full])
+
+    for text <- ~w(one two three) do
+      assert export(ctx, b, docx(text)) == :error
+      assert [path] = pending(ctx)
+      assert {:ok, _, data} = Pending.read(ctx.dir, path)
+      assert data == docx(text)
+    end
+
+    # Another reason is no reason to forget anything.
+    Drive.next(ctx.drive, :restart_begin, [{:error, :unavailable}])
+    assert export(ctx, b, docx("four")) == :error
+    assert length(pending(ctx)) == 2
+
+    for path <- pending(ctx),
+        {:ok, _, data} = Pending.read(ctx.dir, path),
+        data == docx("four"),
+        do: Pending.delete(path)
+
+    # An employee has made room.
+    assert export(ctx, b, docx("five"), status: 2) == :ok
+    assert [%{user: "1000000000001", data: data}] = Drive.copies(ctx.drive)
+    assert data == docx("five")
+    assert pending(ctx) == []
+  end
+
+  test "a lost right counts before a file that changed, whoever came first", ctx do
+    for {first, second} <- [{"7", "8"}, {"8", "7"}] do
+      had = length(Drive.copies(ctx.drive))
+      people = for user <- [first, second], into: %{}, do: {user, open(ctx, user)}
+      %{"7" => a, "8" => b} = people
+      change(ctx, b)
+      Drive.replace(ctx.drive, "f1", docx("outside of #{first}"))
+      Drive.revoke(ctx.drive, a.cap)
+      export(ctx, b, docx("mine #{first}"), status: 2)
+      # The old grant is for the version before, so the copy waits for a new one.
+      for path <- pending(ctx),
+          do: assert({:ok, %{"authors" => ["8"]}, _} = Pending.read(ctx.dir, path))
+
+      open(ctx, "8")
+      assert length(Drive.copies(ctx.drive)) == had + 1
+      assert %{user: "8", peer: nil} = List.last(Drive.copies(ctx.drive))
+      assert pending(ctx) == []
+      send(room(ctx), :engine_lost)
+      sync(ctx)
+    end
+  end
+
+  test "what the lost author typed counts until a save confirms it", ctx do
+    for {typed, copies} <- [before: 1, during: 0, later: 0] do
+      Drive.file(ctx.drive, "f1", "Отчёт.docx", docx("start"))
+      had = length(Drive.copies(ctx.drive))
+      a = open(ctx, "7")
+      b = open(ctx, "8")
+      change(ctx, a)
+      tick(ctx, 3_000)
+      nonce = asked(a)
+      # The export was made at some moment after the command. Nobody knows whether it has this.
+      if typed == :during, do: change(ctx, a)
+      assert export(ctx, b, docx("both #{typed}"), nonce: nonce) == :ok
+      if typed == :later, do: change(ctx, a)
+      change(ctx, b)
+      Drive.change(ctx.drive, a.cap, edit: false)
+      # Seen first at the traffic of either of them.
+      assert auth(ctx, b) == :error
+      result = export(ctx, b, docx("more #{typed}"), status: 2)
+      assert result == if(copies == 1, do: :ok, else: :error)
+      assert length(Drive.copies(ctx.drive)) == had + copies
+      assert version(ctx) == 2
+      assert length(pending(ctx)) == 1 - copies
+      for path <- pending(ctx), do: Pending.delete(path)
+      assert Drive.live(ctx.drive) == []
+    end
+  end
+
+  test "nothing new after a lost right makes no copy", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    autosaved(ctx, b, docx("saved"))
+    Drive.revoke(ctx.drive, a.cap)
+    assert export(ctx, b, docx("saved", time: 4), status: 2) == :ok
+    assert {version(ctx), Drive.copies(ctx.drive), pending(ctx)} == {2, [], []}
+    assert Drive.live(ctx.drive) == []
+  end
+
+  test "a right lost at the finish leaves no record that needs both", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    change(ctx, b)
+    %{drive: drive} = ctx
+
+    :sys.replace_state(room(ctx), fn s ->
+      base = fn op, cap, fields ->
+        if op == :finish, do: Drive.revoke(drive, a.cap)
+        Drive.call(drive, op, cap, fields)
+      end
+
+      %{s | base: base}
+    end)
+
+    assert export(ctx, b, docx("mine")) == :ok
+    assert [%{user: "8", peer: nil}] = Drive.copies(ctx.drive)
+    assert {version(ctx), pending(ctx)} == {1, []}
+  end
+
+  test "without an answer of the Drive the work of the other is kept in their name", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    change(ctx, b)
+    Drive.revoke(ctx.drive, a.cap)
+    Drive.next(ctx.drive, :restart_begin, {:error, :unavailable})
+    assert export(ctx, b, docx("mine"), status: 2) == :error
+    [path] = pending(ctx)
+    assert {:ok, %{"authors" => ["8"], "submitter" => "8"}, _} = Pending.read(ctx.dir, path)
+    # The next start of this person makes the copy.
+    c = open(ctx, "8")
+    assert notice(ctx, c) == "copy"
+    assert [%{user: "8", peer: nil}] = Drive.copies(ctx.drive)
+    assert pending(ctx) == []
+  end
+
+  defp authors(ctx) do
+    for path <- pending(ctx) do
+      {:ok, %{"authors" => authors}, _} = Pending.read(ctx.dir, path)
+      authors
+    end
+  end
+
+  test "a save without an answer waits for nobody who lost the right since", ctx do
+    for status <- [6, 2] do
+      Drive.file(ctx.drive, "f1", "Отчёт.docx", docx("start"))
+      had = length(Drive.copies(ctx.drive))
+      a = open(ctx, "7")
+      b = open(ctx, "8")
+      change(ctx, b)
+      Drive.next(ctx.drive, :finish, {:error, :unavailable})
+      Drive.next(ctx.drive, :outcome, {:error, :unavailable})
+      assert export(ctx, b, docx("mine #{status}")) == :error
+      assert authors(ctx) == [["7", "8"]]
+      Drive.revoke(ctx.drive, a.cap)
+      change(ctx, b)
+      assert export(ctx, b, docx("mine #{status} and more"), status: status) == :ok
+      made = Drive.copies(ctx.drive) |> Enum.drop(had)
+      assert Enum.all?(made, &match?(%{user: "8", peer: nil}, &1))
+      wanted = for text <- ["mine #{status}", "mine #{status} and more"], do: docx(text)
+      assert Enum.sort(for c <- made, do: c.data) == Enum.sort(wanted)
+      assert {version(ctx), pending(ctx)} == {1, []}
+      if status == 6, do: export(ctx, b, docx("mine 6 and more", time: 4), status: 2)
+      assert length(Drive.copies(ctx.drive)) == had + 2
+      c = open(ctx, "8")
+      assert notice(ctx, c) == "live"
+      ask(ctx, {:done, c.key})
+    end
+  end
+
+  test "the last save without an answer needs no other export to be kept", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    change(ctx, b)
+    Drive.next(ctx.drive, :finish, {:error, :unavailable})
+    Drive.next(ctx.drive, :outcome, List.duplicate({:error, :unavailable}, 2))
+    assert export(ctx, b, docx("mine"), status: 2) == :error
+    Drive.revoke(ctx.drive, a.cap)
+    # The Drive is still silent, then it answers.
+    tick(ctx, 1_000, :sweep)
+    assert {Drive.copies(ctx.drive), authors(ctx)} == {[], [["7", "8"]]}
+    tick(ctx, 10_000, :sweep)
+    assert [%{user: "8", peer: nil, data: data}] = Drive.copies(ctx.drive)
+    assert data == docx("mine")
+    assert {version(ctx), pending(ctx)} == {1, []}
+  end
+
+  test "the engine may have named the lost author for the save without an answer", ctx do
+    # Only they could ask what became of it. The grant of the other one tells as much.
+    for {lost, version, copies} <- [
+          {{:error, :unavailable}, 1, ["one", "one and two"]},
+          {:lost, 2, ["one and two"]}
+        ] do
+      Drive.file(ctx.drive, "f1", "Отчёт.docx", docx("start"))
+      had = length(Drive.copies(ctx.drive))
+      a = open(ctx, "7")
+      b = open(ctx, "8")
+      change(ctx, b)
+      Drive.next(ctx.drive, :finish, lost)
+      Drive.next(ctx.drive, :outcome, {:error, :unavailable})
+      assert export(ctx, a, docx("one")) == :error
+      Drive.revoke(ctx.drive, a.cap)
+      change(ctx, b)
+      assert export(ctx, b, docx("one and two"), status: 2) == :ok
+      made = Drive.copies(ctx.drive) |> Enum.drop(had)
+      assert Enum.all?(made, &match?(%{user: "8", peer: nil}, &1))
+      assert Enum.sort(for c <- made, do: c.data) == Enum.sort(Enum.map(copies, &docx/1))
+      assert {version(ctx), pending(ctx)} == {version, []}
+      c = open(ctx, "8")
+      assert notice(ctx, c) == "live"
+      ask(ctx, {:done, c.key})
+    end
+  end
+
+  test "a lost author who typed too does not hold the room without an answer", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    change(ctx, a)
+    change(ctx, b)
+    Drive.next(ctx.drive, :finish, {:error, :unavailable})
+    Drive.next(ctx.drive, :outcome, {:error, :unavailable})
+    assert export(ctx, a, docx("both")) == :error
+    Drive.revoke(ctx.drive, a.cap)
+    tick(ctx, 10_000, :sweep)
+    refute the(ctx, a.key)
+    assert {authors(ctx), Drive.copies(ctx.drive)} == {[["7", "8"]], []}
+    # The other one can go on.
+    c = open(ctx, "8")
+    autosaved(ctx, c, docx("later"))
+    assert notice(ctx, c) == "saved"
+  end
+
+  test "records of earlier exports go to the one who inherits", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    change(ctx, b)
+    Drive.next(ctx.drive, :begin, {:error, :unavailable})
+    # The engine may name either of them.
+    assert export(ctx, a, docx("one")) == :error
+    Drive.next(ctx.drive, :begin, {:error, :unavailable})
+    assert export(ctx, b, docx("one and two")) == :error
+    assert authors(ctx) == [["7", "8"], ["7", "8"]]
+    Drive.revoke(ctx.drive, a.cap)
+    # The Drive takes one of them now, the other one at the next start.
+    Drive.next(ctx.drive, :restart_begin, [{:error, :unavailable}])
+    assert export(ctx, b, docx("one, two and three"), status: 2) == :ok
+    assert authors(ctx) == [["8"]]
+    assert length(Drive.copies(ctx.drive)) == 2
+    c = open(ctx, "8")
+    assert notice(ctx, c) == "copy"
+    assert pending(ctx) == []
+    copies = Drive.copies(ctx.drive)
+    assert Enum.all?(copies, &match?(%{user: "8", peer: nil}, &1))
+    wanted = for text <- ["one", "one and two", "one, two and three"], do: docx(text)
+    assert Enum.sort(for c <- copies, do: c.data) == Enum.sort(wanted)
+  end
+
+  test "a record with unconfirmed edits of the lost author still needs both", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    change(ctx, a)
+    tick(ctx, 3_000)
+    Drive.next(ctx.drive, :begin, {:error, :unavailable})
+    assert export(ctx, b, docx("text of 7"), nonce: asked(a)) == :error
+    # They take it back, and the next save confirms that. The first text never was in the Drive.
+    change(ctx, a)
+    tick(ctx, 10_000)
+    assert export(ctx, b, docx("clean"), nonce: asked(a)) == :ok
+    Drive.revoke(ctx.drive, a.cap)
+    change(ctx, b)
+    assert export(ctx, b, docx("clean and mine"), status: 2) == :ok
+    assert [%{user: "8", peer: nil, data: data}] = Drive.copies(ctx.drive)
+    assert data == docx("clean and mine")
+    assert authors(ctx) == [["7", "8"]]
+    c = open(ctx, "8")
+    assert notice(ctx, c) == "await_peer"
+    assert length(Drive.copies(ctx.drive)) == 1
+  end
+
+  test "a record with what the file already holds makes no copy for the one who inherits", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    change(ctx, b)
+    Drive.next(ctx.drive, :begin, {:error, :unavailable})
+    assert export(ctx, a, docx("one")) == :error
+    tick(ctx, 3_000)
+    assert export(ctx, b, docx("one", time: 4), nonce: asked(b)) == :ok
+    assert authors(ctx) == [["7", "8"]]
+    Drive.revoke(ctx.drive, a.cap)
+    assert export(ctx, b, docx("one"), status: 2) == :ok
+    assert {version(ctx), Drive.copies(ctx.drive), pending(ctx)} == {2, [], []}
+  end
+
+  test "a record from before a save stays one of its own version", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    change(ctx, b)
+    Drive.next(ctx.drive, :begin, {:error, :unavailable})
+    assert export(ctx, b, docx("one")) == :error
+    autosaved(ctx, b, docx("two"))
+    Drive.revoke(ctx.drive, a.cap)
+    change(ctx, b)
+    assert export(ctx, b, docx("three"), status: 2) == :ok
+    made = for c <- Drive.copies(ctx.drive), do: {c.user, c.peer, c.version, c.data}
+    assert made == [{"8", nil, 1, docx("one")}, {"8", nil, 2, docx("three")}]
+    assert {version(ctx), pending(ctx)} == {2, []}
+  end
+
+  test "records of those who worked here before keep their names", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    change(ctx, b)
+    Drive.next(ctx.drive, :begin, {:error, :unavailable})
+    assert export(ctx, b, docx("with 7")) == :error
+    {nonce, _} = left(ctx, a, b)
+    assert export(ctx, b, docx("with 7 and more"), nonce: nonce) == :ok
+    c = open(ctx, "9")
+    Drive.revoke(ctx.drive, c.cap)
+    assert export(ctx, b, docx("last"), status: 2) == :ok
+    assert authors(ctx) == [["7", "8"]]
+    assert [%{user: "8", peer: nil}] = Drive.copies(ctx.drive)
   end
 
   ## Two authors, one leaves
@@ -1142,6 +1838,19 @@ defmodule PerimetrCloud.Office.RoomTest do
     refute the(ctx, p.key)
   end
 
+  test "what the file has already waits for nobody after a lost right", ctx do
+    # Alone, or both without the right.
+    for {who, n} <- [{["7"], 1}, {["7", "8"], 2}] do
+      all = [a | _] = for id <- who, do: open(ctx, id)
+      autosaved(ctx, a, docx("saved #{n}"))
+      for p <- all, do: Drive.revoke(ctx.drive, p.cap)
+      # The engine ends the document with one more export of the same.
+      assert export(ctx, a, docx("saved #{n}", time: 4), status: 2) == :ok
+      assert {version(ctx), Drive.copies(ctx.drive), pending(ctx)} == {n + 1, [], []}
+      assert Drive.live(ctx.drive) == []
+    end
+  end
+
   test "revoked between the close and the late export", ctx do
     p = open(ctx, "7")
     autosaved(ctx, p, docx("one"))
@@ -1305,6 +2014,379 @@ defmodule PerimetrCloud.Office.RoomTest do
     assert notice(ctx, b) == "denied"
   end
 
+  ## Names
+
+  defp name(p), do: p.config.editorConfig.user.name
+  defp labels(ctx, p), do: ask(ctx, {:labels, p.sid})
+
+  test "the engine knows no names of a file that somebody outside may see", ctx do
+    Drive.show(ctx.drive, "f1")
+    a = open(ctx, "7")
+    assert name(a) == "Сотрудник"
+    b = open(ctx, "1000000000001", external: true)
+    assert {a.key, "Клиент"} == {b.key, name(b)}
+    refute inspect({a.config, b.config}) =~ "Имя"
+
+    # Only the employee learns who works there, of both.
+    assert labels(ctx, a) == %{a.ident => "Имя 7", b.ident => "Имя 1000000000001 (Ромашка)"}
+    # Somebody from outside reads their own name and no other.
+    assert labels(ctx, b) == %{b.ident => "Имя 1000000000001"}
+    # Who only reads is alone there, and nothing of it is saved.
+    reader = open(ctx, "1000000000002", external: true, edit: false)
+    assert name(reader) == "Имя 1000000000002"
+    refute reader.key == a.key
+
+    # Among employees all is as before.
+    Drive.file(ctx.drive, "f2", "План.docx", docx("start"))
+
+    {:ok, sid, config} =
+      GenServer.call(room(ctx, "f2"), {:start, Drive.grant(ctx.drive, "f2", "7")})
+
+    assert config.editorConfig.user.name == "Имя 7"
+    assert GenServer.call(room(ctx, "f2"), {:labels, sid}) == nil
+  end
+
+  test "who edits a PDF is told to a client without the name", ctx do
+    pdf_file(ctx)
+    Drive.show(ctx.drive, "f1")
+    a = open(ctx, "7")
+    b = open(ctx, "1000000000001", external: true)
+    assert b.config.editorConfig.mode == "view"
+    assert note(b) =~ "правит Сотрудник"
+    refute note(b) =~ "Имя"
+    assert note(open(ctx, "8")) =~ "правит Имя 7"
+    assert notice(ctx, a) == "live"
+  end
+
+  test "a client does not join even one employee whose name the engine knows", ctx do
+    a = open(ctx, "7")
+    assert name(a) == "Имя 7"
+    Drive.show(ctx.drive, "f1")
+    b = open(ctx, "1000000000001", external: true)
+    refute b.key == a.key
+    assert b.config.editorConfig.mode == "view"
+    assert note(b) =~ "правит сотрудник"
+    refute inspect(b.config) =~ "Имя 7"
+  end
+
+  test "a document with names ends when its file is opened to a client, with all saved", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    assert {name(a), name(b)} == {"Имя 7", "Имя 8"}
+    change(ctx, b)
+
+    # Something else was opened: nothing happens here.
+    send(room(ctx), :shared)
+    refute the(ctx, a.key).exposed
+    Drive.show(ctx.drive, "f1")
+    send(room(ctx), :shared)
+
+    # Until the end the client can read what is saved, and is told why.
+    c = open(ctx, "1000000000001", external: true)
+    refute c.key == a.key
+    assert c.config.editorConfig.mode == "view"
+    assert note(c) =~ "правит сотрудник"
+
+    # First the edit is saved as always.
+    tick(ctx, 3_000)
+    assert export(ctx, a, docx("work"), user: b.ident, nonce: asked(a)) == :ok
+    assert content(ctx) == docx("work")
+    assert notice(ctx, a) == "saved"
+
+    # The engine holds something newer yet, so it goes on.
+    answers(ctx, [:sent])
+    advance(ctx, 700)
+    tick(ctx, 250)
+    asked(a)
+    settled(ctx, a)
+    assert auth(ctx, a) == {:ok, a.key}
+    assert export(ctx, a, docx("more"), user: b.ident) == :ok
+
+    # Now it has nothing, and somebody types at that moment.
+    advance(ctx, 60_000)
+    answers(ctx, [:none])
+    :sys.suspend(room(ctx))
+    send(room(ctx), :autosave)
+    change = Task.async(fn -> ask(ctx, {:changed, b.sid}) end)
+    Process.sleep(20)
+    :sys.resume(room(ctx))
+    assert Task.await(change)
+    settled(ctx, a)
+    assert auth(ctx, b) == {:ok, a.key}
+    asked(a)
+    tick(ctx, 3_000)
+    assert export(ctx, a, docx("last"), user: b.ident, nonce: asked(a)) == :ok
+
+    answers(ctx, [:none])
+    tick(ctx, 3_500)
+    asked(a)
+    settled(ctx, a)
+
+    for p <- [a, b] do
+      assert auth(ctx, p) == :error
+      refute ask(ctx, {:changed, p.sid})
+      assert notice(ctx, p) == "reopen"
+    end
+
+    assert content(ctx) == docx("last")
+    # The late export of the engine is no version, and one with news would be kept.
+    v = version(ctx)
+    assert export(ctx, a, docx("last"), status: 2) == :ok
+    assert version(ctx) == v
+
+    # Everybody opens it again, without names.
+    again = open(ctx, "7")
+    guest = open(ctx, "1000000000001", external: true)
+    assert {name(again), name(guest)} == {"Сотрудник", "Клиент"}
+    assert again.key == guest.key
+    assert notice(ctx, again) == "live"
+  end
+
+  # Lets the engine say that it holds nothing newer, as often as it is asked.
+  defp calm(ctx, p, seconds) do
+    for _ <- 1..div(seconds, 5) do
+      answers(ctx, [:none])
+      tick(ctx, 5_000)
+      settled(ctx, p)
+    end
+  end
+
+  test "whether a client sees a file is asked until the Drive answers", ctx do
+    a = open(ctx, "7")
+    assert name(a) == "Имя 7"
+    Drive.next(ctx.drive, :info, List.duplicate({:error, :unavailable}, 3))
+    send(room(ctx), :shared)
+    calm(ctx, a, 60)
+    # It was something else that was opened.
+    assert auth(ctx, a) == {:ok, a.key}
+    asks = length(Drive.calls(ctx.drive, :info))
+    calm(ctx, a, 60)
+    assert length(Drive.calls(ctx.drive, :info)) == asks
+
+    Drive.show(ctx.drive, "f1")
+    Drive.next(ctx.drive, :info, List.duplicate({:error, :unavailable}, 3))
+    send(room(ctx), :shared)
+    calm(ctx, a, 60)
+    assert notice(ctx, a) == "reopen"
+    # The first editor may be gone without a word, the other one still knows.
+    b = open(ctx, "8")
+    assert name(b) == "Сотрудник"
+  end
+
+  test "a file that has changed since counts as open to a client, and its document ends", ctx do
+    # Nothing was typed: there is nothing to save.
+    a = open(ctx, "7")
+    Drive.replace(ctx.drive, "f1", docx("outside"))
+    send(room(ctx), :shared)
+    calm(ctx, a, 10)
+    assert notice(ctx, a) == "reopen"
+    assert Drive.copies(ctx.drive) == []
+
+    # The work goes into one copy, with the names that were there already, and that is all.
+    b = open(ctx, "8")
+    change(ctx, b)
+    Drive.replace(ctx.drive, "f1", docx("outside again"))
+    send(room(ctx), :shared)
+    tick(ctx, 3_000)
+    assert export(ctx, b, docx("work"), nonce: asked(b)) == :ok
+    assert notice(ctx, b) == "copy"
+    calm(ctx, b, 10)
+    assert notice(ctx, b) == "reopen_copy"
+    refute ask(ctx, {:changed, b.sid})
+    assert [%{data: data}] = Drive.copies(ctx.drive)
+    assert data == docx("work")
+
+    # Also if the copy was made before the client could see anything.
+    c = open(ctx, "9")
+    change(ctx, c)
+    Drive.replace(ctx.drive, "f1", docx("outside once more"))
+    tick(ctx, 3_000)
+    assert export(ctx, c, docx("more"), nonce: asked(c)) == :ok
+    calm(ctx, c, 60)
+    assert notice(ctx, c) == "copy"
+    send(room(ctx), :shared)
+    calm(ctx, c, 10)
+    assert notice(ctx, c) == "reopen_copy"
+    assert length(Drive.copies(ctx.drive)) == 2
+  end
+
+  test "in a company without clients nobody ever hears of a client", ctx do
+    Drive.alone(ctx.drive)
+    a = open(ctx, "7")
+    change(ctx, a)
+    Drive.replace(ctx.drive, "f1", docx("outside"))
+    # Another employee is switched off, which lets every document ask.
+    send(room(ctx), :shared)
+    tick(ctx, 3_000)
+    assert export(ctx, a, docx("work"), nonce: asked(a)) == :ok
+    calm(ctx, a, 60)
+    assert notice(ctx, a) == "copy"
+    refute the(ctx, a.key).closed
+
+    # Without an answer the question comes again, and nothing ends before.
+    Drive.next(ctx.drive, :clients, List.duplicate({:error, :unavailable}, 2))
+    send(room(ctx), :shared)
+    calm(ctx, a, 60)
+    assert length(Drive.calls(ctx.drive, :clients)) == 4
+    assert notice(ctx, a) == "copy"
+  end
+
+  test "a page that waits hears why its document ended, whoever opens the file next", ctx do
+    a = open(ctx, "7")
+    Drive.show(ctx.drive, "f1")
+    send(room(ctx), :shared)
+    calm(ctx, a, 10)
+    # Somebody else opens the file before the page has asked again.
+    c = open(ctx, "1000000000001", external: true)
+    assert c.config.editorConfig.mode == "edit"
+    assert notice(ctx, a) == "reopen"
+    assert notice(ctx, c) == "live"
+  end
+
+  test "a page whose document has ended still hears where its work is", ctx do
+    who = "1000000000001"
+
+    for {answers, code} <- [
+          {[], "copy_end"},
+          {[{:error, :too_many_copies}], "copies_end"}
+        ] do
+      p = open(ctx, who, external: true)
+      change(ctx, p)
+      Drive.replace(ctx.drive, "f1", docx("outside, " <> code))
+      Drive.next(ctx.drive, :recovery_begin, answers)
+      # The engine is alone with the document and ends it.
+      assert export(ctx, p, docx(code), status: 2) == :ok
+      assert notice(ctx, p) == code
+      assert auth(ctx, p) == :error
+      refute ask(ctx, {:changed, p.sid})
+      # Also after the next one has begun.
+      next = open(ctx, "7")
+      assert notice(ctx, p) == code
+      ask(ctx, {:done, next.key})
+    end
+
+    # An autosave has made the copy, and nothing was typed since.
+    p = open(ctx, "8")
+    change(ctx, p)
+    Drive.replace(ctx.drive, "f1", docx("outside, at last"))
+    tick(ctx, 3_000)
+    assert export(ctx, p, docx("work of 8"), nonce: asked(p)) == :ok
+    ask(ctx, {:done, p.key})
+    assert notice(ctx, p) == "copy_end"
+
+    # Nothing else is promised to the others: here all is in the file itself.
+    q = open(ctx, "9")
+    autosaved(ctx, q, docx("in place"))
+    assert export(ctx, q, docx("in place"), status: 2) == :ok
+    assert notice(ctx, q) == "denied"
+  end
+
+  test "documents that have ended take no place from the next ones", ctx do
+    for n <- 1..7 do
+      p = open(ctx, "1000000000001", external: true)
+      change(ctx, p)
+      Drive.replace(ctx.drive, "f1", docx("outside #{n}"))
+      assert export(ctx, p, docx("work #{n}"), status: 2) == :ok
+      assert notice(ctx, p) == "copy_end"
+    end
+  end
+
+  test "a document with names whose editor has lost the right asks the other one", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    Drive.revoke(ctx.drive, a.cap)
+    Drive.show(ctx.drive, "f1")
+    send(room(ctx), :shared)
+    assert the(ctx, a.key).exposed
+    assert b.key == a.key
+  end
+
+  test "a client whose space is used up reads, and is told why", ctx do
+    p = open(ctx, "1000000000001", external: true, full: true)
+    assert p.config.editorConfig.mode == "view"
+    assert note(p) =~ "Место для ваших файлов закончилось"
+    # What is open already goes on: nothing that was typed is refused for it.
+    q = open(ctx, "1000000000001", external: true)
+    Drive.change(ctx.drive, q.cap, full: true)
+    assert auth(ctx, q) == {:ok, q.key}
+    autosaved(ctx, q, docx("work"))
+    assert content(ctx) == docx("work")
+  end
+
+  test "a client far beyond their space stops after the last save, an employee goes on", ctx do
+    guest = open(ctx, "1000000000001", external: true)
+    staff = open(ctx, "7")
+
+    save = fn who, text ->
+      change(ctx, who)
+      tick(ctx, 3_000)
+      assert export(ctx, who, docx(text), nonce: asked(guest)) == :ok
+      assert content(ctx) == docx(text)
+    end
+
+    save.(guest, "one")
+    assert notice(ctx, guest) == "saved"
+
+    # The next save tells that the space is gone. What was typed is in it.
+    Drive.change(ctx.drive, guest.cap, over: true)
+    save.(guest, "two")
+    assert notice(ctx, guest) == "limit"
+    assert notice(ctx, staff) == "saved"
+    # The page saves the rest first, and asks for that in the usual way.
+    change(ctx, guest)
+    assert ask(ctx, {:save_now, guest.sid}) == "saving"
+    tick(ctx, 3_000)
+    assert export(ctx, guest, docx("three"), nonce: asked(guest)) == :ok
+    assert ask(ctx, {:save_now, guest.sid}) == "saved"
+
+    # A page that does not listen is stopped here. All that came before is saved.
+    advance(ctx, 100_000)
+    change(ctx, guest)
+    advance(ctx, 30_000)
+    refute ask(ctx, {:changed, guest.sid})
+    tick(ctx, 0)
+    assert export(ctx, guest, docx("four"), nonce: asked(guest)) == :ok
+    assert content(ctx) == docx("four")
+    save.(staff, "five")
+
+    # Somebody has given them more.
+    Drive.change(ctx.drive, guest.cap, over: false)
+    save.(staff, "six")
+    assert ask(ctx, {:changed, guest.sid})
+    refute notice(ctx, guest) == "limit"
+    # Nobody asks for employees alone.
+    assert Enum.all?(Drive.calls(ctx.drive, :space), &(elem(&1, 0) == guest.cap))
+  end
+
+  test "a client leaves room for the other clients, and all of them for the employees", ctx do
+    guest = fn n, client ->
+      who = "10000000000#{n}"
+      Drive.grant(ctx.drive, "f1", who, external: true, edit: false, client: client)
+    end
+
+    # Five documents for one person.
+    one = guest.(10, 1)
+    for _ <- 1..5, do: assert({:ok, _, _} = start(ctx, one))
+    assert {:error, {:occupied, why}} = start(ctx, one)
+    assert why =~ "У вас уже открыто 5 документов"
+
+    # Half of all for one client.
+    for n <- 11..12, _ <- 1..5, do: assert({:ok, _, _} = start(ctx, guest.(n, 1)))
+    assert {:ok, _, _} = start(ctx, guest.(13, 1))
+    assert {:error, {:occupied, why}} = start(ctx, guest.(13, 1))
+    assert why =~ "вашей компании"
+    assert why =~ "16"
+
+    # The other half is for the others.
+    for n <- 20..22, _ <- 1..5, do: assert({:ok, _, _} = start(ctx, guest.(n, 2)))
+    assert {:ok, _, _} = start(ctx, guest.(30, 3))
+    assert Enum.count(sync(ctx).sessions) == 32
+    assert {:error, {:occupied, why}} = start(ctx, guest.(31, 3))
+    assert why =~ "Попробуйте позже"
+    refute why =~ "вашей компании"
+    assert {:ok, _, _} = start(ctx, Drive.grant(ctx.drive, "f1", "7"))
+  end
+
   test "a PDF that is still loading at its editor is open for reading", ctx do
     pdf_file(ctx)
     {:ok, _, _} = start(ctx, Drive.grant(ctx.drive, "f1", "7"))
@@ -1438,6 +2520,17 @@ defmodule PerimetrCloud.Office.RoomTest do
     ask(ctx, {:done, p.key})
     q = open(ctx, "7")
     assert notice(ctx, q) == "copy"
+    assert pending(ctx) == []
+  end
+
+  test "a record from before is kept while there is no room for a copy", ctx do
+    path = crashed(ctx, "lost")
+    Drive.next(ctx.drive, :restart_begin, {:error, :too_many_copies})
+    p = open(ctx, "7")
+    assert notice(ctx, p) == "copies"
+    assert pending(ctx) == [path]
+    ask(ctx, {:done, p.key})
+    assert notice(ctx, open(ctx, "7")) == "copy"
     assert pending(ctx) == []
   end
 

@@ -99,6 +99,9 @@ defmodule PerimetrCloud.Office.Assets do
   @doc "Whether the path can name a fixed file at all."
   def fixed?(engine, path), do: static?(path) or font?(engine, path)
 
+  @doc "Whether `read/3` has it in memory."
+  def kept?(engine, path, gzip), do: :ets.member(@table, {engine.prefix, path, gzip})
+
   @doc "`{:ok, body, type, headers, cache?}`, or `:error` if it is no such file."
   def read(engine, path, gzip) do
     key = {engine.prefix, path, gzip}

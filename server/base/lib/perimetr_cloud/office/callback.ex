@@ -7,7 +7,7 @@ defmodule PerimetrCloud.Office.Callback do
   """
   @behaviour Plug
   import Plug.Conn
-  alias PerimetrCloud.Office
+  alias PerimetrCloud.{External, Office}
   alias PerimetrCloud.Office.{Engine, Jwt, Package, Result, Rooms, Serial}
   require Logger
 
@@ -87,7 +87,7 @@ defmodule PerimetrCloud.Office.Callback do
     nonce = if message["forcesavetype"] == 0, do: message["userdata"]
 
     with [user] when is_binary(user) <- message["users"],
-         {:ok, path} <- Result.path(to_string(message["url"]), Office.origin(), key) do
+         {:ok, path} <- Result.path(to_string(message["url"]), origins(), key) do
       # One export at a time, also in memory.
       Serial.run(@exports, fn ->
         with {:ok, data} <- Result.read(socket, path),
@@ -125,6 +125,9 @@ defmodule PerimetrCloud.Office.Callback do
 
   defp handle(4, key, _, _), do: if(Rooms.done(key) == :error, do: :error, else: :ok)
   defp handle(_, _, _, _), do: :error
+
+  # The engine calls itself by the name that a browser used, and outside it has another.
+  defp origins, do: [Office.origin() | List.wrap(External.editor())]
 
   defp failed(key, nonce) do
     Rooms.unsaved(key, nonce)

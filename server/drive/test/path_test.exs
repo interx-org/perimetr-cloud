@@ -106,7 +106,14 @@ defmodule PerimetrDrive.PathTest do
     DriveQA.Base.put(
       "device",
       {:ok,
-       %{account_id: "owner", workspace_id: "space", active: true, member: true, dav_root: r}}
+       %{
+         account_id: "owner",
+         workspace_id: "space",
+         active: true,
+         member: true,
+         external: false,
+         dav_root: r
+       }}
     )
 
     assert {:error, :unauthorized} = D.list(d, "device")

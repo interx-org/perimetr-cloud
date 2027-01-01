@@ -110,6 +110,14 @@ defmodule PerimetrCloud.SystemTest do
       :gen_tcp.close(socket)
       assert System.free_port!("127.0.0.1", port) == :ok
     end
+
+    test "a missing address on this server is distinguished from a busy port" do
+      error = assert_raise Refused, fn -> System.free_port!("192.0.2.1", 8443) end
+      assert error.message =~ "no longer has the address 192.0.2.1"
+      assert error.message =~ "address"
+      refute error.message =~ "ss -ltnp"
+      refute error.message =~ "lsof"
+    end
   end
 
   test "free space is told for a folder and refused for a missing one", %{dir: dir} do

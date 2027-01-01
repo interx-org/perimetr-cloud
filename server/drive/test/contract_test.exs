@@ -23,8 +23,14 @@ defmodule PerimetrDrive.ContractTest do
 
     {space, id} = @consumer.recipient
 
-    assert {:ok, %{workspace_id: ^space, account_id: ^id, active: true, member: true}} =
+    assert {:ok,
+            %{workspace_id: ^space, account_id: ^id, active: true, member: true, external: false}} =
              Base.active_account(:injected, space, id)
+
+    {session, space, id} = @consumer.guest
+
+    assert {:ok, %{workspace_id: ^space, account_id: ^id, external: true}} =
+             Base.current_principal(:injected, session)
   end
 
   test "missing Base never falls back to an account ID or anonymous access" do
@@ -49,7 +55,8 @@ defmodule PerimetrDrive.ContractTest do
     end
 
     for {w, a} <- [{"other", "reader"}, {"space", "editor"}] do
-      Base.put(:override, {:ok, %{workspace_id: w, account_id: a, active: true, member: true}})
+      answer = %{workspace_id: w, account_id: a, active: true, member: true, external: false}
+      Base.put(:override, {:ok, answer})
       assert {:error, :invalid_account} = Drive.grant(d, "qa-one", root.id, "reader", :read)
     end
 

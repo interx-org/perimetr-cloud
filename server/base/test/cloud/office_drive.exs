@@ -14,6 +14,8 @@ defmodule PerimetrCloud.OfficeDrive do
           uploads: %{},
           receipts: %{},
           copies: [],
+          shown: [],
+          clients: true,
           made: %{},
           calls: [],
           next: %{},
@@ -23,6 +25,12 @@ defmodule PerimetrCloud.OfficeDrive do
 
   def file(d, id, name, data),
     do: Agent.update(d, &put_in(&1.files[id], %{name: name, version: 1, data: data}))
+
+  @doc "A company that has no clients at all."
+  def alone(d), do: Agent.update(d, &%{&1 | clients: false})
+
+  @doc "The file is open to somebody outside from now on."
+  def show(d, id), do: Agent.update(d, &%{&1 | shown: [id | &1.shown]})
 
   @doc "A grant for a person, as the page of the Drive issues it."
   def grant(d, file, user, opts \\ []) do
@@ -38,6 +46,12 @@ defmodule PerimetrCloud.OfficeDrive do
         edit: Keyword.get(opts, :edit, not old?(f.name)),
         # The right to make a file beside it.
         write: Keyword.get(opts, :write, true),
+        external: Keyword.get(opts, :external, false),
+        # The number of the client that somebody from outside belongs to.
+        client: if(opts[:external], do: Keyword.get(opts, :client, 1)),
+        full: Keyword.get(opts, :full, false),
+        # The client has used up the space that is left for what is open already.
+        over: Keyword.get(opts, :over, false),
         live: true
       }
 
@@ -97,6 +111,11 @@ defmodule PerimetrCloud.OfficeDrive do
     do: {{:ok, %{}}, if(g, do: put_in(s.grants[cap].live, false), else: s)}
 
   defp act(_, s, _, g, _) when g == nil or not g.live, do: {{:error, :forbidden}, s}
+  defp act(:space, s, _, g, _), do: {{:ok, %{over: g.over}}, s}
+  defp act(:clients, s, _, _, _), do: {{:ok, %{any: s.clients}}, s}
+
+  # Nobody here has left for good.
+  defp act(:left, s, _, _, _), do: {{:error, :forbidden}, s}
 
   defp act(op, s, cap, g, fields)
        when op in [:outcome, :restart_begin, :recovery_begin, :recovery_chunk, :recovery_finish],
@@ -120,6 +139,11 @@ defmodule PerimetrCloud.OfficeDrive do
     end
   end
 
+  defp now(:info, s, cap, %{full: true} = g, f, fields) do
+    {{:ok, info}, s} = now(:info, s, cap, %{g | full: false, edit: false}, f, fields)
+    {{:ok, Map.put(info, :why, {"docs.client_full", %{}})}, s}
+  end
+
   defp now(op, s, _, g, f, _) when op in [:info, :check],
     do:
       {{:ok,
@@ -128,7 +152,12 @@ defmodule PerimetrCloud.OfficeDrive do
           version: f.version,
           name: f.name,
           user: g.user,
-          label: "Имя " <> g.user,
+          label: "Имя " <> g.user <> if(g.external, do: " (Ромашка)", else: ""),
+          own: "Имя " <> g.user,
+          role: if(g.external, do: "Клиент", else: "Сотрудник"),
+          external: g.external,
+          client: g.client,
+          shown: g.external or g.file in s.shown,
           edit: g.edit,
           lang: "ru",
           size: byte_size(f.data)

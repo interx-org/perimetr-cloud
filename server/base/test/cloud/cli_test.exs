@@ -42,7 +42,14 @@ defmodule PerimetrCloud.CLITest do
     end
 
     def units, do: Application.fetch_env!(:perimetr_base, :cli_units)
-    def wait_ready(_, :site), do: Application.get_env(:perimetr_base, :cli_ready, :ok)
+    def wait_ready(_, _), do: Application.get_env(:perimetr_base, :cli_ready, :ok)
+    def linger?, do: true
+    def usable?(ip), do: ip in Application.get_env(:perimetr_base, :cli_usable, [ip])
+    def suggest, do: Application.get_env(:perimetr_base, :cli_suggest, "192.168.50.9")
+    def network_of("192.168.50." <> _), do: "192.168.50.0/24"
+    def network_of("10.20.30." <> _), do: "10.20.30.0/24"
+    def network_of(_), do: nil
+    def free_port!(_, _), do: :ok
 
     defp tell(message) do
       send(:cli_test, message)
@@ -64,6 +71,8 @@ defmodule PerimetrCloud.CLITest do
       Application.put_env(:perimetr_base, :cloud, old)
       Application.delete_env(:perimetr_base, :cli_ready)
       Application.delete_env(:perimetr_base, :cli_loaded)
+      Application.delete_env(:perimetr_base, :cli_usable)
+      Application.delete_env(:perimetr_base, :cli_suggest)
       File.rm_rf!(home)
     end)
 
@@ -219,10 +228,96 @@ defmodule PerimetrCloud.CLITest do
   test "help lists every command", ctx do
     {0, text} = run(ctx, ["help"])
 
-    for word <- ~w(status copy outside share join accept update uninstall logs),
+    for word <- ~w(status address copy outside share join accept update uninstall logs),
         do: assert(text =~ word)
 
     refute text =~ "import"
+  end
+
+  test "status diagnoses a changed IP and address / install --ip switch to the new one", ctx do
+    File.chmod!(ctx.home, 0o700)
+    state = Path.join(ctx.home, "state")
+    File.mkdir_p!(Path.join(state, "data"))
+    for p <- [state, Path.join(state, "data")], do: File.chmod!(p, 0o700)
+    rev = String.duplicate("a", 40)
+    PerimetrCloud.TLS.create!(state, "192.168.50.4")
+    ca_fp = PerimetrCloud.TLS.fingerprint(state)
+
+    File.write!(
+      Path.join(state, "installation.json"),
+      Jason.encode!(%{
+        root: state,
+        host: "192.168.50.4",
+        clients: "192.168.50.0/24",
+        port: 8443,
+        revision: rev,
+        fixed: true
+      })
+    )
+
+    File.write!(Path.join([ctx.home, "units", "test-cloud.service"]), "[Service]\n")
+
+    # Machine's IP changed from .4 to .38
+    Application.put_env(:perimetr_base, :cli_usable, ["192.168.50.9", "10.20.30.7"])
+    Application.put_env(:perimetr_base, :cli_suggest, "192.168.50.9")
+
+    {0, status_before} = run(ctx, ["status"])
+    assert status_before =~ "no longer has 192.168.50.4"
+    assert status_before =~ "address 192.168.50.9"
+
+    # Switching using suggested IP (`perimetr address` with no argument)
+    assert {0, after_addr} = run(ctx, ["address"])
+    assert after_addr =~ "https://192.168.50.9:8443/"
+    refute after_addr =~ "no longer has"
+    assert PerimetrCloud.TLS.fingerprint(state) == ca_fp
+    refute PerimetrCloud.TLS.renew!(state, "192.168.50.9")
+
+    # Also works via `install --ip` on an already-installed release
+    pkg = Path.join([ctx.home, "releases", String.slice(rev, 0, 12)])
+    File.mkdir_p!(Path.join(pkg, "bin"))
+    File.write!(Path.join(pkg, "bin/run"), "one")
+
+    raw_manifest =
+      Jason.encode!(%{
+        format: 1,
+        version: "0.2.3",
+        target: PerimetrCloud.System.platform(),
+        files: %{"bin/run" => Files.sha256("one")}
+      })
+
+    pkg_rev = String.slice(Files.sha256(raw_manifest), 0, 40)
+    pkg = Path.join([ctx.home, "releases", String.slice(pkg_rev, 0, 12)])
+    File.mkdir_p!(Path.join(pkg, "bin"))
+    File.write!(Path.join(pkg, "bin/run"), "one")
+    File.write!(Path.join(pkg, "manifest.json"), raw_manifest)
+
+    for file <- ["config.json", "state/installation.json"] do
+      p = Path.join(ctx.home, file)
+      m = p |> File.read!() |> Jason.decode!() |> Map.put("revision", pkg_rev)
+      File.write!(p, Jason.encode!(m))
+    end
+
+    out_same =
+      capture_io(fn ->
+        assert 0 == CLI.main(["install"], home: ctx.home, package: pkg)
+      end)
+
+    assert out_same =~ "This version is already installed."
+
+    out_reip =
+      capture_io(fn ->
+        assert 0 ==
+                 CLI.main(["install", "--ip", "10.20.30.7"],
+                   home: ctx.home,
+                   package: pkg
+                 )
+      end)
+
+    refute out_reip =~ "This version is already installed."
+    assert out_reip =~ "https://10.20.30.7:8443/"
+    assert PerimetrCloud.Install.load!(ctx.home)["clients"] == "10.20.30.0/24"
+    assert PerimetrCloud.TLS.fingerprint(state) == ca_fp
+    refute PerimetrCloud.TLS.renew!(state, "10.20.30.7")
   end
 
   test "status, logs, share and uninstall work through launchd without journalctl", ctx do

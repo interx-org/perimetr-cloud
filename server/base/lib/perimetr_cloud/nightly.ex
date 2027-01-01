@@ -7,6 +7,8 @@ defmodule PerimetrCloud.Nightly do
   never end the service. Where `config.json` names a systemd unit, its timer
   does this; on Windows the owner window also leaves online `copy-request.json`
   jobs here so manual and nightly copies run one at a time without stopping the site.
+  While any copy runs, `service/copying.txt` is there: the control program waits for its
+  end before it stops the service for something else.
   """
   use GenServer, shutdown: 15_000
   alias PerimetrCloud.{Backup, Files, Install, Refused}
@@ -20,6 +22,7 @@ defmodule PerimetrCloud.Nightly do
   @hour ~T[02:00:00]
   @request "service/copy-request.json"
   @failed "service/copy-failed.txt"
+  @mark "service/copying.txt"
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -33,6 +36,9 @@ defmodule PerimetrCloud.Nightly do
       Backup.tag?(name) and binary_part(name, 0, 16) >= since and binary_part(name, 0, 16) <= now
     end)
   end
+
+  @doc "Removes the mark of a copy that broke off with the service. Every start does this first."
+  def unmark(home), do: File.rm(Path.join(home, @mark))
 
   @doc "The private folder of the copies; it is made when it is missing."
   def folder!(home), do: ensure_folder!(folder(home))
@@ -73,6 +79,7 @@ defmodule PerimetrCloud.Nightly do
     req_path = Path.join(data.home, @request)
 
     if File.exists?(req_path) do
+      mark(data.home)
       {:ok, task} = Task.start_link(fn -> handle_request(data.home, req_path) end)
       {:noreply, %{data | task: task, kind: :request}}
     else
@@ -89,6 +96,7 @@ defmodule PerimetrCloud.Nightly do
   def handle_info(:check, %{task: nil} = data) do
     if settled?(data.home) and not external_timer?(data.home) and
          due?(names(copies_of(data.home)), DateTime.utc_now()) do
+      mark(data.home)
       {:ok, task} = Task.start_link(fn -> copy(data) end)
       {:noreply, %{data | task: task, kind: :nightly}}
     else
@@ -101,11 +109,13 @@ defmodule PerimetrCloud.Nightly do
   def handle_info({:EXIT, task, reason}, %{task: task, kind: :request} = data)
       when is_pid(task) do
     _ = reason
+    unmark(data.home)
     Process.send_after(self(), :poll_request, data.request_check)
     {:noreply, %{data | task: nil, kind: nil}}
   end
 
   def handle_info({:EXIT, task, reason}, %{task: task} = data) when is_pid(task) do
+    unmark(data.home)
     wait = if reason == :normal, do: data.check, else: data.retry
     {:noreply, later(%{data | task: nil, kind: nil}, wait)}
   end
@@ -116,8 +126,9 @@ defmodule PerimetrCloud.Nightly do
   @impl true
   def terminate(_, %{task: nil}), do: :ok
 
-  def terminate(_, %{task: task}) do
+  def terminate(_, %{task: task} = data) do
     Process.exit(task, :kill)
+    unmark(data.home)
 
     receive do
       {:EXIT, ^task, _} -> :ok
@@ -125,6 +136,9 @@ defmodule PerimetrCloud.Nightly do
       5000 -> :ok
     end
   end
+
+  # Without the mark a copy is only less protected, so a failure here stops nothing.
+  defp mark(home), do: File.write(Path.join(home, @mark), "copy")
 
   defp later(data, wait) do
     Process.send_after(self(), :check, wait)

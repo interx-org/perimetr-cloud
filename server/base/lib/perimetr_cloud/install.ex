@@ -215,6 +215,101 @@ defmodule PerimetrCloud.Install do
     meta
   end
 
+  @doc """
+  Moves an existing installation in `state` to a new address under the same CA,
+  keeping accounts, passwords, documents and port untouched.
+  """
+  def set_address!(state, ip, clients) do
+    path = Path.join(state, "installation.json")
+    need!(File.exists?(path), "data without an installation record")
+    meta = path |> Files.read!(4096) |> Jason.decode!()
+    need!(meta["fixed"] == true, "this is evaluation data, not a permanent installation")
+    {ip, clients} = System.network!(ip, clients)
+    TLS.renew!(state, ip, force: ip != meta["host"])
+    known = meta["addresses"]
+    meta = if known, do: %{meta | "addresses" => [ip | known -- [ip, meta["host"]]]}, else: meta
+    meta = Map.merge(meta, %{"host" => ip, "clients" => clients})
+    Files.atomic!(path, Jason.encode!(meta))
+    meta
+  end
+
+  @doc """
+  Switches an installed server to `opts[:ip]` (or the suggested private IP) and
+  `opts[:clients]`, reissuing its server certificate under the same authority.
+  Rolls back if the service fails to answer on the new address.
+  """
+  def readdress!(cfg, opts \\ []) do
+    need!(opts[:port] in [nil, cfg["port"]], "this data uses port #{cfg["port"]}")
+    ip = address!(opts[:ip] || suggested!())
+    clients = opts[:clients] || kept_clients(cfg["clients"], ip) || network!(ip)
+    {ip, clients} = System.network!(ip, clients)
+    if ip != cfg["ip"], do: for(p <- [cfg["port"], cfg["port"] + 1], do: host().free_port!(ip, p))
+
+    home = cfg["home"]
+    st = state(cfg)
+
+    tracked = [
+      Path.join(st, "installation.json"),
+      Path.join(st, "server.crt"),
+      Path.join(st, "server.key"),
+      Path.join(home, "config.json"),
+      Path.join(home, "connect.json")
+    ]
+
+    before = for p <- tracked, do: {p, File.read(p)}
+    was_present = present?(home)
+
+    if was_present do
+      stop!(cfg)
+
+      if ip == cfg["ip"],
+        do: for(p <- [cfg["port"], cfg["port"] + 1], do: host().free_port!(ip, p))
+    end
+
+    try do
+      meta = set_address!(st, ip, clients)
+
+      next =
+        cfg
+        |> Map.merge(%{"ip" => ip, "clients" => clients})
+        |> then(fn c ->
+          if meta["addresses"], do: Map.put(c, "addresses", meta["addresses"]), else: c
+        end)
+
+      if was_present do
+        write_profile!(next)
+        save!(next)
+        launch!(next)
+
+        with {:error, reason} <- host().wait_ready(next, :site) do
+          raise Refused,
+                "the service did not start: #{reason}; see: #{services().where_logs(next)}"
+        end
+      else
+        start!(next)
+      end
+
+      next
+    rescue
+      error ->
+        stop_quietly(cfg)
+
+        for {p, content} <- before do
+          case content do
+            {:ok, bytes} ->
+              mode = if String.ends_with?(p, ".key"), do: 0o600, else: 0o600
+              Files.atomic!(p, bytes, mode)
+
+            _ ->
+              File.rm(p)
+          end
+        end
+
+        if was_present and host().usable?(cfg["ip"]), do: launch!(cfg)
+        reraise error, __STACKTRACE__
+    end
+  end
+
   @doc "Public connection data for the desktop client; no passwords or private keys."
   def write_profile!(cfg) do
     data = %{

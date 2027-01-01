@@ -12,6 +12,8 @@ defmodule PerimetrCloud.Runtime do
 
   @status "status.json"
   @new "service/new.json"
+  @address "service/address.json"
+  @address_failed "service/address-failed.txt"
 
   @doc """
   Entry point of the release. `<home>/releases/<revision>` is where it runs from.
@@ -76,11 +78,13 @@ defmodule PerimetrCloud.Runtime do
     new = new(opts[:home], state)
     if new, do: Files.close!(opts[:home]), else: Files.private!(opts[:home])
     File.rm(Path.join(opts[:home], @status))
+    PerimetrCloud.Nightly.unmark(opts[:home])
     Postgres.stop_orphan(opts[:home])
     PerimetrCloud.Handover.take!(opts[:home], opts[:package], opts[:revision])
     if new, do: first!(new, state, opts)
     PerimetrCloud.Update.take!(opts[:home], opts[:revision])
     PerimetrCloud.Restore.take!(opts[:home], opts[:package], opts[:revision])
+    take_address!(opts[:home], state, opts[:revision])
     meta = existing!(state, opts[:revision])
     PerimetrCloud.System.network!(meta["host"], meta["clients"])
     port = PerimetrCloud.System.check_port!(meta["port"])
@@ -89,6 +93,72 @@ defmodule PerimetrCloud.Runtime do
     if TLS.renew!(state, meta["host"]), do: IO.puts("HTTPS certificate renewed under the same CA")
     profile!(opts[:home], meta)
     {:ok, meta}
+  end
+
+  # On Windows the control program leaves `service/address.json` and restarts the service.
+  defp take_address!(home, state, revision) do
+    path = Path.join(home, @address)
+
+    if File.exists?(path) do
+      File.rm(Path.join(home, @address_failed))
+
+      try do
+        asked = path |> Files.read!(4096) |> Jason.decode!()
+        need!(is_map(asked), "the address request is damaged")
+        meta = existing!(state, revision)
+
+        given_ip =
+          if is_binary(asked["ip"]) and String.trim(asked["ip"]) != "",
+            do: String.trim(asked["ip"])
+
+        ip = given_ip || PerimetrCloud.System.suggest()
+        need!(is_binary(ip), "this computer has no address in a private network yet")
+        {ip, _} = PerimetrCloud.System.network!(ip, ip <> "/32")
+
+        need!(
+          PerimetrCloud.System.usable?(ip),
+          "this server cannot use the address #{ip}; give the address of its network card"
+        )
+
+        given_clients =
+          if is_binary(asked["clients"]) and String.trim(asked["clients"]) != "",
+            do: String.trim(asked["clients"])
+
+        clients =
+          given_clients ||
+            if(PerimetrCloud.System.inside?(ip, meta["clients"]), do: meta["clients"]) ||
+            PerimetrCloud.System.network_of(ip)
+
+        need!(is_binary(clients), "the network of the address #{ip} is unknown")
+        {ip, clients} = PerimetrCloud.System.network!(ip, clients)
+        port = PerimetrCloud.System.check_port!(meta["port"])
+        for p <- [port, port + 1], do: PerimetrCloud.System.free_port!(ip, p)
+
+        updated = PerimetrCloud.Install.set_address!(state, ip, clients)
+        cfg_path = Path.join(home, "config.json")
+
+        if File.exists?(cfg_path) do
+          cfg =
+            cfg_path
+            |> Files.read!(8192)
+            |> Jason.decode!()
+            |> Map.merge(%{"ip" => ip, "clients" => clients})
+
+          Files.atomic!(cfg_path, Jason.encode!(cfg, pretty: true))
+        end
+
+        profile!(home, updated)
+        IO.puts("Server address changed to " <> ip)
+      rescue
+        error in Refused ->
+          File.write!(Path.join(home, @address_failed), error.message)
+
+        error ->
+          File.write!(Path.join(home, @address_failed), "failed: #{inspect(error.__struct__)}")
+      after
+        File.rm(path)
+      end
+    end
   end
 
   # Data taken from the other system brings its own authority, so the file is
@@ -176,6 +246,8 @@ defmodule PerimetrCloud.Runtime do
         # Stops after the site and before the database.
         {PerimetrCloud.Handover, opts},
         %{id: PerimetrBase, type: :supervisor, start: {__MODULE__, :start_base, [opts]}},
+        # Stops after the editor, so what people outside typed is still saved.
+        {PerimetrCloud.External, opts},
         {__MODULE__.Engine, opts},
         {PerimetrCloud.Nightly, opts}
       ],
@@ -302,6 +374,7 @@ defmodule PerimetrCloud.Runtime.Database do
     state = Path.join(opts[:home], "state")
     ident = opts[:meta]["cluster"]
     {:ok, port} = Postgres.start(state, ident)
+    :ok = Postgres.permit!(state, port, ident)
     Process.send_after(self(), :watch, @watch)
     {:ok, %{state: state, ident: ident, port: port}}
   end

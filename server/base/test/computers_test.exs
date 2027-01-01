@@ -744,7 +744,7 @@ defmodule PerimetrBase.ComputersTest do
     schema = DatabaseConfig.schema!(false, schema)
     {:ok, repo} = Repo.start_link(qa_schema: schema)
 
-    for part <- ~w(_computers _structure _personnel _positions _catalog _org) ++ [""],
+    for part <- ~w(_clients _computers _structure _personnel _positions _catalog _org) ++ [""],
         do: DB.run(Repo, "DROP SCHEMA IF EXISTS #{schema}#{part} CASCADE")
 
     Supervisor.stop(repo)

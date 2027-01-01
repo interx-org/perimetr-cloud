@@ -44,4 +44,13 @@ defmodule PerimetrBase.I18n do
   end
 
   def known?(key), do: Map.has_key?(@ru, key)
+
+  @doc """
+  The key of what somebody from `outside` reads instead. They have no Drive, no history and
+  no way to make room on the server, so some lines have other words for them.
+  """
+  def key(key, outside) do
+    own = key <> "_client"
+    if outside and known?(own), do: own, else: key
+  end
 end

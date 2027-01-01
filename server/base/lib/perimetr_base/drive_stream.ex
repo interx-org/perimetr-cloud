@@ -47,7 +47,8 @@ defmodule PerimetrBase.DriveStream do
                 n.version,
                 pos,
                 min(left, D.block_size()),
-                root
+                root,
+                n[:pin]
               )
             end
 

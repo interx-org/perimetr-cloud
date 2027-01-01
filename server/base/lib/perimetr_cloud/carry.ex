@@ -560,9 +560,11 @@ defmodule PerimetrCloud.Carry do
     end
   end
 
+  # The words of documents, see PerimetrBase.DriveSearch, are made again from the
+  # documents on the other computer.
   defp dump!(state, package, port, snapshot, target) do
     without =
-      for table <- ~w(perimetr_drive.chunks perimetr_drive.versions perimetr_carry.*),
+      for table <- ~w(perimetr_drive.chunks perimetr_drive.versions perimetr_carry.* *_search.*),
           do: "--exclude-table-data=" <> table
 
     args = ["-Fc", "-Z", "zstd:3", "--snapshot=" <> snapshot, "-f", target] ++ without

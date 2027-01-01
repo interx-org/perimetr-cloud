@@ -36,7 +36,8 @@ defmodule PerimetrBase do
       PerimetrBase.DriveSlots,
       {PerimetrBase.DriveSpace, dir},
       {PerimetrBase.Gate, {storage, runtime}},
-      PerimetrBase.DrivePages
+      PerimetrBase.DrivePages,
+      PerimetrBase.DriveSearch
     ]
 
     children =

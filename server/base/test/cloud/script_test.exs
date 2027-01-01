@@ -5,6 +5,7 @@ defmodule PerimetrCloud.ScriptTest do
   alias PerimetrCloud.Files
 
   @script Path.expand("../../../package/install.sh", __DIR__)
+  @perimetr Path.expand("../../../package/perimetr", __DIR__)
   @engine "10.0.0-aaaaaaaaaaaa"
   @deb "the package of the vendor"
 
@@ -433,5 +434,35 @@ defmodule PerimetrCloud.ScriptTest do
     File.chmod!(ctx.home, 0o755)
     assert {text, 1} = run(ctx)
     assert text =~ "chmod 700"
+  end
+
+  test "one operation waits for another, a change of the address too", ctx do
+    release = Path.join(ctx.home, "releases/0123456789ab/bin")
+    File.mkdir_p!(release)
+    wrapper = Path.join(release, "perimetr")
+    File.cp!(@perimetr, wrapper)
+    File.chmod!(wrapper, 0o700)
+    program(release, "perimetr_base", ~S(shift 2; echo "$1" >>"$ORDER"))
+
+    # Another operation holds the real lock for a second.
+    program(ctx.top, "both", ~S"""
+    flock "$2/.lock" sh -c 'touch "$ORDER"; sleep 1; echo other >>"$ORDER"' &
+    until [ -e "$ORDER" ]; do sleep 0.02; done
+    "$2/releases/0123456789ab/bin/perimetr" "$1"
+    wait
+    """)
+
+    for command <- ~w(copy address) do
+      order = Path.join(ctx.top, "order-" <> command)
+
+      {text, 0} =
+        System.cmd(Path.join(ctx.top, "both"), [command, ctx.home],
+          env: [{"ORDER", order}],
+          stderr_to_stdout: true
+        )
+
+      assert File.read!(order) == "other\n#{command}\n"
+      assert text =~ "Waiting for another operation"
+    end
   end
 end

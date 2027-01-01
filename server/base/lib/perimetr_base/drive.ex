@@ -1,16 +1,23 @@
 defmodule PerimetrBase.Drive do
   @moduledoc false
   @behaviour PerimetrDrive.Base
-  alias PerimetrBase.{Accounts, Computers, DB, Gate, Password, Repo}
-  alias PerimetrDrive.{Input, Postgres}
+  alias PerimetrBase.{Accounts, ClientFolders, Clients, Computers, DB, Gate, Password, Repo}
+  alias PerimetrCloud.Office.Rooms
+  alias PerimetrDrive.{Base, Input, Postgres}
 
   @impl true
-  def interface, do: "perimetr.base.drive/0.1.0-qa.1"
+  def interface, do: "perimetr.base.drive/0.2.0-qa.1"
   def handle, do: handle(Repo, __MODULE__)
 
-  # Every handle of the Drive is made here, so that each write knows the free space.
-  def handle(repo, base),
-    do: %{PerimetrDrive.new(repo, base) | space: &PerimetrBase.DriveSpace.enough?/1}
+  # Every handle of the Drive is made here, so that each write knows the free space and what
+  # holds for people from outside.
+  def handle(repo, base) do
+    %{
+      PerimetrDrive.new(repo, base)
+      | space: &PerimetrBase.DriveSpace.enough?/1,
+        outside: PerimetrBase.ClientRules
+    }
+  end
 
   # Sticky opt-in on a brand new Base schema. Both sides must agree on
   # every restart. Never infer disabled mode from a database error.
@@ -42,27 +49,66 @@ defmodule PerimetrBase.Drive do
       org = DB.schema!(db)
 
       for office <- offices do
-        :ok = Postgres.revoke_member!(query(db), workspace(org, office), to_string(id))
+        w = workspace(org, office)
+        ClientFolders.remember!(db, w, to_string(id))
+        :ok = Postgres.revoke_member!(query(db), w, to_string(id))
       end
+
+      Rooms.recheck()
     end
+  end
+
+  # The employee works in this office, again or for the first time.
+  def welcome!(db, id) do
+    if office = effective_office_id(db, id),
+      do: ClientFolders.forget!(db, workspace(db, office), to_string(id))
   end
 
   def password_reset!(db, id) do
     if Gate.drive?(), do: Postgres.revoke_devices!(query(db), DB.schema!(db), to_string(id))
   end
 
-  defp workspace(org, id), do: org <> "_" <> to_string(id)
+  def workspace(org, id) when is_binary(org), do: org <> "_" <> to_string(id)
+  def workspace(db, id), do: workspace(DB.schema!(db), id)
 
   # The native session never leaves the server. Bind the chosen office for
   # all calls while building one page, including any separate metadata reads.
-  # A computer of the desktop program is {:app, token}, see Computers.
+  # A computer of the desktop program is {:app, token}, see Computers. A person of a client,
+  # who comes from outside, is {:ext, sid}, see Clients.
   def context(key), do: DB.read(&context!(&1, &2, key))
+
+  # Browser pages send a signed-out visitor to sign-in instead of a dead-end 403.
+  def web_context(sid) do
+    DB.read(fn db, settings ->
+      user = if settings["phase"] == "active", do: signed(db, :web, sid)
+
+      if user == nil,
+        do: DB.reject(db, :anonymous),
+        else: context!(db, settings, {:web, sid}, user)
+    end)
+  end
 
   defp context!(db, settings, key) do
     {kind, sid} = if is_tuple(key), do: key, else: {:web, key}
+    user = if settings["phase"] == "active", do: signed(db, kind, sid)
+    context!(db, settings, {kind, sid}, user)
+  end
 
-    with "active" <- settings["phase"],
-         %{"role" => "employee", "id" => id} = user <- signed(db, kind, sid),
+  defp context!(db, settings, {:ext, sid}, user) do
+    if user == nil, do: DB.reject(db, :forbidden)
+    w = workspace(db, user["office_id"])
+
+    %{
+      session: "ext:#{w}:#{sid}",
+      user: user,
+      organization: settings["organization"],
+      workspace: w,
+      external: true
+    }
+  end
+
+  defp context!(db, settings, {kind, sid}, user) do
+    with %{"role" => "employee", "id" => id} <- user,
          %{"office_id" => office, "name" => name} <- office(db, id) do
       if kind == :app, do: :ok = Computers.touch(db, sid)
       w = workspace(DB.schema!(db), office)
@@ -72,7 +118,8 @@ defmodule PerimetrBase.Drive do
         user: user,
         organization: settings["organization"],
         office: name,
-        workspace: w
+        workspace: w,
+        external: false
       }
     else
       _ -> DB.reject(db, :forbidden)
@@ -81,6 +128,7 @@ defmodule PerimetrBase.Drive do
 
   defp signed(db, :web, sid), do: Accounts.current(db, sid)
   defp signed(db, :app, token), do: Computers.current(db, token)
+  defp signed(db, :ext, sid), do: if(Gate.drive?(), do: Clients.current(db, sid))
 
   # Everything a computer finds at the top: own folders under their names, shared
   # ones with the name of the owner. The label is also the first part of the path,
@@ -89,7 +137,9 @@ defmodule PerimetrBase.Drive do
     DB.read(fn db, settings ->
       ctx = context!(db, settings, {:app, token})
       me = to_string(ctx.user["id"])
-      found = Postgres.roots(query(db), %{workspace_id: ctx.workspace, account_id: me})
+      # Computers belong to employees only, see context!/4.
+      p = %{workspace_id: ctx.workspace, account_id: me, external: false}
+      found = Postgres.roots(query(db), p)
       owners = found |> Enum.map(& &1.owner_id) |> Enum.uniq()
 
       people =
@@ -158,18 +208,60 @@ defmodule PerimetrBase.Drive do
       DB.one(db, "SELECT phase FROM settings WHERE id=1 FOR SHARE") == %{"phase" => "active"}
   end
 
+  @doc """
+  The person of a session in the form that the queries of the Drive take, for the modules
+  that ask them directly.
+  """
+  def person(query, token) do
+    case Base.person(__MODULE__, Repo, token) do
+      {:ok, p} -> {:ok, Base.hosted(__MODULE__, Repo, Postgres, query, p)}
+      :error -> {:error, :denied}
+    end
+  end
+
+  @doc """
+  The same person under the lock of the workspace. Who it is must not change during the wait.
+  All else is asked again: whose folders are open to somebody from outside may have changed,
+  and a right in another folder must not disturb this work.
+  """
+  def locked_person(query, token) do
+    with {:ok, %{workspace_id: w, account_id: id, external: external}} <- person(query, token),
+         :ok <- Postgres.lock(query, w),
+         {:ok, %{workspace_id: ^w, account_id: ^id, external: ^external} = p} <-
+           person(query, token),
+         do: {:ok, p},
+         else: (_ -> {:error, :denied})
+  end
+
   @impl true
   def current_principal(db, token) do
     if allowed?(db), do: resolve(db, token), else: {:error, :denied}
   end
 
+  @doc """
+  What stands for the name of a person where others from outside may read it: in the name of a
+  copy and in an open document. A file can be opened to a client later, so a copy never has
+  the real name. The history has it, for employees.
+  """
+  def role(external),
+    do: PerimetrBase.I18n.t(if(external, do: "docs.client", else: "role.employee"), %{})
+
   defp resolve(db, <<kind::binary-size(3), ":", value::binary>>) when kind in ["web", "app"] do
     with [w, sid] <- String.split(value, ":", parts: 2),
-         %{"role" => "employee", "id" => id} = user <-
-           signed(db, String.to_existing_atom(kind), sid),
+         %{"role" => "employee", "id" => id} <- signed(db, String.to_existing_atom(kind), sid),
          %{"office_id" => office} <- office(db, id),
          ^w <- workspace(DB.schema!(db), office) do
-      {:ok, Map.put(principal(w, to_string(id)), :display_name, user["name"])}
+      {:ok, w |> principal(id, false) |> Map.put(:display_name, role(false))}
+    else
+      _ -> {:error, :denied}
+    end
+  end
+
+  defp resolve(db, "ext:" <> value) do
+    with [w, sid] <- String.split(value, ":", parts: 2),
+         %{"id" => id, "office_id" => office} <- signed(db, :ext, sid),
+         ^w <- workspace(db, office) do
+      {:ok, w |> principal(id, true) |> Map.put(:display_name, role(true))}
     else
       _ -> {:error, :denied}
     end
@@ -189,7 +281,7 @@ defmodule PerimetrBase.Drive do
            ),
          %{"office_id" => office} <- office(db, id),
          ^w <- workspace(DB.schema!(db), office) do
-      {:ok, Map.put(principal(w, to_string(id)), :dav_root, root)}
+      {:ok, w |> principal(id, false) |> Map.put(:dav_root, root)}
     else
       _ -> {:error, :denied}
     end
@@ -197,7 +289,16 @@ defmodule PerimetrBase.Drive do
 
   defp resolve(_, _), do: {:error, :denied}
 
-  defp principal(w, id), do: %{active: true, member: true, workspace_id: w, account_id: id}
+  # Who is from outside is decided by where the account lives, see Clients. Nothing that
+  # somebody sends takes part in it.
+  defp principal(w, id, external),
+    do: %{
+      active: true,
+      member: true,
+      external: external,
+      workspace_id: w,
+      account_id: to_string(id)
+    }
 
   defp eligible_accounts(db) do
     """
@@ -210,18 +311,44 @@ defmodule PerimetrBase.Drive do
   @impl true
   def active_account(db, w, id) do
     with true <- allowed?(db),
-         true <- Regex.match?(~r/\A[1-9][0-9]{0,18}\z/, id),
-         %{"id" => _} <-
-           DB.one(db, eligible_accounts(db) <> " AND u.id::text=$1", [id, DB.schema!(db), w]) do
-      {:ok, principal(w, id)}
+         true <- Regex.match?(~r/\A[1-9][0-9]{0,17}\z/, id),
+         external = Clients.outside?(id),
+         true <- if(external, do: client?(db, w, id), else: employee?(db, w, id)) do
+      {:ok, principal(w, id, external)}
     else
       _ -> {:error, :denied}
     end
   end
 
+  defp client?(db, w, id) do
+    office = Clients.active_office(db, String.to_integer(id))
+    office != nil and workspace(db, office) == w
+  end
+
+  defp employee?(db, w, id) do
+    sql = eligible_accounts(db) <> " AND u.id::text=$1"
+    DB.one(db, sql, [id, DB.schema!(db), w]) != nil
+  end
+
+  @doc "Everybody who works in the office of a workspace and may have folders there."
+  def employees(db, workspace) do
+    sql = eligible_accounts(db) <> " AND $1::text='' ORDER BY u.name,u.id"
+    DB.rows(db, sql, ["", DB.schema!(db), workspace])
+  end
+
+  @doc "The folders from the top one down to the folder `id`, each with its number and name."
+  def trail(session, id, below \\ [])
+  def trail(_, nil, below), do: {:ok, below}
+
+  def trail(session, id, below) do
+    with {:ok, {node, _}} <- PerimetrDrive.rights(handle(), session, id),
+         do: trail(session, node.parent_id, [Map.take(node, [:id, :name]) | below])
+  end
+
   def recipients(session) do
     DB.read(fn db, _ ->
-      with {:ok, p} <- current_principal(db, session) do
+      # Nobody from outside learns who works here.
+      with {:ok, %{external: false} = p} <- current_principal(db, session) do
         DB.rows(
           db,
           eligible_accounts(db) <> " AND u.id::text<>$1 ORDER BY u.name,u.id",

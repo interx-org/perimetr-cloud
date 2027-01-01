@@ -47,6 +47,9 @@ article h2, .person strong { flex: 1; min-width: 8rem }
 form + form, .person, .contact { border-top: 1px solid var(--edge); padding-top: .85rem }
 form + form { margin-top: 1rem }
 .contact { padding: .48rem 0; font-size: .93rem }
+.found p { margin: 0 0 .4rem; font-size: .88rem; overflow-wrap: anywhere }
+.path, .path a { color: #536871 }
+mark { background: #ffe9a8; color: inherit; border-radius: .2em; padding: 0 .1em }
 label, legend { font-size: .9rem; font-weight: 600 }
 label, .search input { flex: 1 1 9rem; min-width: 0 }
 input, button, select, textarea, .button {
@@ -66,7 +69,7 @@ fieldset { margin: 0; border: 1px solid var(--edge); border-radius: .6rem; min-w
 .search { align-items: center }
 .search input { margin: 0 }
 .notice:not([hidden]) {
-  position: fixed; z-index: 20; top: max(1rem,env(safe-area-inset-top)); inset-inline-end: 1rem;
+  position: fixed; z-index: 20; bottom: max(1rem,env(safe-area-inset-bottom)); inset-inline-end: 1rem;
   display: flex; align-items: center; gap: .65rem; max-width: min(25rem,100% - 2rem);
   background: #fff; color: #13534c; border: 1px solid #c9e6df; border-radius: .85rem;
   box-shadow: 0 6px 26px #0f383b24; padding: .3rem; padding-inline-start: 1rem;
@@ -84,7 +87,7 @@ fieldset { margin: 0; border: 1px solid var(--edge); border-radius: .6rem; min-w
 form[aria-busy=true] button { opacity: .7; cursor: progress }
 @media (prefers-reduced-motion: no-preference) {
   .notice { animation: toast-in .16s ease-out }
-  @keyframes toast-in { from { opacity: 0; transform: translateY(-5px) } }
+  @keyframes toast-in { from { opacity: 0; transform: translateY(5px) } }
 }
 #https-warning {
   color: #782f08; background: #fff4df; border-inline-start: .25rem solid #bf580a;
@@ -132,6 +135,10 @@ form[aria-busy=true] button { opacity: .7; cursor: progress }
 .fields button, #staff-profile > button { justify-self: start }
 .actions { display: flex; flex-wrap: wrap; gap: .55rem; margin-top: 1rem }
 .secondary,.secondary:hover { color: var(--accent); background: #e7f5f2 }
+.quiet,.quiet:hover { color: var(--accent); background: transparent }
+.quiet:hover { text-decoration: underline }
+.danger button { justify-self: start; color: #a43731; background: #fff0ef }
+.danger button:hover { background: #ffe0dd }
 .actions .remove { margin-inline-start:auto; color:#a43731; background: transparent }
 .actions .remove:hover { background:#fff0ef }
 .list-title { display:flex; align-items:center; gap:.65rem; margin:1.75rem 0 .65rem; font-weight:700 }
@@ -169,7 +176,7 @@ table { border-collapse: collapse; width: 100%; white-space: nowrap; text-align:
 td, th { padding: .6rem; border-bottom: 1px solid var(--edge); font-size: .92rem }
 @media(max-width: 560px) {
   nav { gap: .7rem }
-  nav span { display: none }
+  nav span:not(.who) { display: none }
   .search input, .person strong { flex-basis: 100% }
   .row > label { flex-basis: 100% }
   section, article { padding: 1rem }
@@ -242,3 +249,50 @@ input:is([name="details[email]"], [name="details[site]"], [name="details[phone]"
 .preview-page input { position: absolute; width: 1px; height: 1px; padding: 0; opacity: 0 }
 .preview-page img { display: block; width: 100%; height: auto; cursor: zoom-in }
 .preview-page input:checked + img { width: auto; min-width: 175%; cursor: zoom-out }
+.file-note { margin: 0 0 .7rem; padding: .6rem .8rem; border-radius: .6rem; color: #782f08; background: #fff4df }
+.file-note p { color: inherit; margin-bottom: 0 }
+.path { margin: 0 0 .35rem; font-size: .93rem }
+.file-row .actions { margin: 0; align-items: center }
+.file-row > :first-child, #uploads bdi { flex: 1 1 12rem }
+.actions > form { padding: 0; border: 0; margin: 0 }
+.actions > form > button { min-height: 46px }
+.contact form + form { padding: 0; border: 0; margin: 0 }
+.actions + .contact, .actions + section { margin-top: 1rem }
+main > .button { width: fit-content; margin-top: .6rem }
+@media(max-width: 700px) {
+  .actions > form > button { padding: .68rem .55rem; font-size: .85rem }
+  .file-row > :first-child, .file-row > span { flex-basis: 100% }
+}
+.outsider .catalog-details + .catalog-details { margin-top: 0; border-top: 0 }
+.outsider .catalog-details[open] { padding-bottom: .8rem }
+.check.long { flex-wrap: nowrap; align-items: start }
+.check.long input { flex: none; margin-top: .15rem }
+.contact .plain button { text-align: start }
+.journal table { white-space: normal }
+.journal td:first-child { min-width: 6.5rem }
+.journal td { text-align: start; vertical-align: top }
+/* The words of a name stay whole. Only a very long one breaks, before it pushes the table out. */
+.journal td:is(:nth-child(2), :nth-child(3), :nth-child(6)) { overflow-wrap: break-word }
+@media(min-width: 701px) {
+  .journal td:not(:nth-child(5)) bdi { display: inline-block; max-width: min(12rem, 15vw) }
+}
+@media(max-width: 700px) {
+  .journal thead, .journal .none { display: none }
+  .journal table, .journal tbody, .journal tr, .journal td { display: block }
+  .journal tr { padding: .6rem 0; border-bottom: 1px solid var(--edge) }
+  .journal tr:last-child { border: 0 }
+  .journal td { position: relative; min-height: 1.5em; padding: .1rem 0; padding-inline-start: 6.5rem; border: 0 }
+  .journal td::before { content: attr(data-label); position: absolute; inset-inline-start: 0; color: #506973 }
+}
+.contact .mark { order: 1; flex-basis: 100% }
+.contact:has(.mark) { row-gap: .3rem }
+#uploads-state { font-weight: 600 }
+#uploads .records { margin-top: 1rem }
+#uploads .records:empty { display: none }
+#uploads li { padding: .55rem 0 }
+#uploads li .contact { border: 0 }
+#uploads li .actions { margin: .2rem 0 0; align-items: end }
+#uploads-show { width: fit-content }
+#uploads li .actions:empty { display: none }
+#uploads li form { flex: 1 1 16rem }
+progress { width: min(14rem, 45%); height: .7rem; accent-color: var(--accent) }

@@ -185,6 +185,52 @@ defmodule PerimetrCloud.RuntimeTest do
     :gen_tcp.close(socket)
   end
 
+  test "service/address.json moves the server from a lost IP to the new IP under the same CA",
+       ctx do
+    ca_before = TLS.fingerprint(ctx.state)
+    inst_path = Path.join(ctx.state, "installation.json")
+    meta = inst_path |> File.read!() |> Jason.decode!()
+
+    # Simulate DHCP changing the computer's IP away from 192.168.253.253: without address.json it cannot start.
+    File.write!(
+      inst_path,
+      Jason.encode!(%{meta | "host" => "192.168.253.253", "clients" => "192.168.253.0/24"})
+    )
+
+    service_dir = Path.join(ctx.home, "service")
+    File.mkdir_p!(service_dir)
+
+    # The power went during a copy. Its mark must not hold up the change of the address.
+    mark = Path.join(service_dir, "copying.txt")
+    File.write!(mark, "copy")
+    assert {:error, %Refused{message: msg}} = start(ctx)
+    assert msg =~ "no longer has the address 192.168.253.253"
+    refute File.exists?(mark)
+
+    # Refused address request records address-failed.txt and removes address.json.
+    File.write!(Path.join(service_dir, "address.json"), Jason.encode!(%{ip: "192.168.253.254"}))
+    assert {:error, %Refused{}} = start(ctx)
+    refute File.exists?(Path.join(service_dir, "address.json"))
+    assert File.read!(Path.join(service_dir, "address-failed.txt")) =~ "192.168.253.254"
+
+    # Valid address request switches to ctx.host, renews leaf cert under same CA, updates connect.json, and boots.
+    File.write!(
+      Path.join(service_dir, "address.json"),
+      Jason.encode!(%{ip: ctx.host, clients: ctx.host <> "/32"})
+    )
+
+    {:ok, pid} = start(ctx)
+    assert_receive {:engine, _, opts}, 5000
+    assert opts.host == ctx.host
+    refute File.exists?(Path.join(service_dir, "address.json"))
+    refute File.exists?(Path.join(service_dir, "address-failed.txt"))
+    assert Runtime.ready?(ctx.host, ctx.port, ctx.state, @revision)
+    assert TLS.fingerprint(ctx.state) == ca_before
+    refute TLS.renew!(ctx.state, ctx.host)
+    assert Jason.decode!(File.read!(Path.join(ctx.home, "connect.json")))["ip"] == ctx.host
+    Supervisor.stop(pid, :shutdown)
+  end
+
   defp start(ctx),
     do: Runtime.start_link(home: ctx.home, package: package!(), revision: @revision)
 

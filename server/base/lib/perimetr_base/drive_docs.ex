@@ -5,7 +5,7 @@ defmodule PerimetrBase.DriveDocs do
   use GenServer
   require Logger
 
-  alias PerimetrBase.{Drive, DriveEditor, DriveRecovery}
+  alias PerimetrBase.{ClientRules, Clients, DB, Drive, DriveEditor, DriveRecovery}
   alias PerimetrBase.{Locale, Password, RuntimeConfig}
   alias PerimetrCloud.Office.Legacy
   alias PerimetrDrive, as: D
@@ -16,6 +16,8 @@ defmodule PerimetrBase.DriveDocs do
   @ttl 1200
   @sweep 60_000
   @per_user 50
+  # Of a person from outside.
+  @per_guest 20
   # Recovery requests remembered by one capability. None is ever forgotten.
   @receipts 64
   @recovery ~w(recovery_begin recovery_chunk recovery_finish)a
@@ -41,9 +43,35 @@ defmodule PerimetrBase.DriveDocs do
   # caller that times out does not know whether a publication was committed.
   def call(op, cap, fields \\ %{})
 
-  def call(op, cap, fields) when op in [:convert, :follow] and is_binary(cap) do
-    with {:ok, origin} <- GenServer.call(__MODULE__, {:origin, cap}, 60_000),
+  # `:space` is whether the client of this person has used up even what is left for documents
+  # that are open already. It does not mind whether the file has changed meanwhile.
+  # The same holds for `:clients`, whether the company has any at all.
+  def call(op, cap, fields)
+      when op in [:convert, :follow, :space, :clients] and is_binary(cap) do
+    {kind, check} =
+      case op do
+        :space -> {:edit, :outcome}
+        :clients -> {:any, :outcome}
+        _ -> {:view, :origin}
+      end
+
+    with {:ok, origin} <- GenServer.call(__MODULE__, {:origin, cap, kind, check}, 60_000),
          do: beside(op, origin, fields)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  # The last edits of somebody who can write here no more, from a private record of the
+  # gateway. They go to the owner of the folder, see DriveRecovery.
+  def call(:left, cap, %{data: data} = record) when is_binary(cap) do
+    with {:ok, %{session: session, file: file}} <-
+           GenServer.call(__MODULE__, {:origin, cap, :edit, :origin}, 60_000),
+         :edit <- mode(record.name),
+         do: DriveRecovery.left(session, file, Map.delete(record, :data), data),
+         else: (
+           {:error, _} = error -> error
+           _ -> {:error, :unsupported}
+         )
   catch
     :exit, _ -> {:error, :unavailable}
   end
@@ -66,14 +94,28 @@ defmodule PerimetrBase.DriveDocs do
   defp beside(:convert, _, _), do: {:error, :unsupported}
 
   # A grant for that file, for the same person.
-  defp beside(:follow, %{session: session, file: file, sid: sid, lang: lang}, _) do
+  defp beside(:follow, %{session: session, file: file} = origin, _) do
+    case DriveRecovery.converted(session, file) do
+      {:ok, %{copy: %{id: id}}} -> grant(origin, id)
+      {:ok, %{copy: nil}} -> {:error, :not_found}
+      error -> error
+    end
+  end
+
+  defp beside(:clients, _, _), do: DB.read(fn db, _ -> %{any: Clients.any?(db)} end)
+
+  defp beside(:space, %{sid: sid}, _) do
+    with {:ok, ctx} <- Drive.context(sid),
+         do:
+           {:ok, %{over: match?({:ext, _}, sid) and ClientRules.over?(to_string(ctx.user["id"]))}}
+  end
+
+  defp grant(%{session: session, sid: sid, lang: lang}, id) do
     with {:ok, %{session: ^session} = ctx} <- Drive.context(sid),
-         {:ok, %{copy: %{id: id}}} <- DriveRecovery.converted(session, file),
          {:ok, {%{version: version}, _}} <- D.rights(Drive.handle(), session, id),
          {:ok, cap} <- Locale.with_locale({lang, lang}, fn -> issue(ctx, id, version) end) do
       {:ok, %{cap: cap}}
     else
-      {:ok, %{copy: nil}} -> {:error, :not_found}
       {:error, _} = error -> error
       _ -> {:error, :forbidden}
     end
@@ -108,7 +150,7 @@ defmodule PerimetrBase.DriveDocs do
          {:ok, %{size: size}} <- D.open_file(d, ctx.session, id, version),
          :ok <- size(size) do
       [kind, _, sid] = String.split(ctx.session, ":", parts: 3)
-      sid = if kind == "app", do: {:app, sid}, else: sid
+      sid = %{"app" => {:app, sid}, "ext" => {:ext, sid}}[kind] || sid
 
       GenServer.call(
         __MODULE__,
@@ -173,7 +215,9 @@ defmodule PerimetrBase.DriveDocs do
   def handle_call({:issue, entry}, _, state) do
     caps = live(state.caps)
 
-    if Enum.count(caps, fn {_, e} -> e.user == entry.user end) < @per_user do
+    limit = if match?({:ext, _}, entry[:sid]), do: @per_guest, else: @per_user
+
+    if Enum.count(caps, fn {_, e} -> e.user == entry.user end) < limit do
       cap = Password.token()
       caps = Map.put(caps, Password.digest(cap), Map.put(entry, :expires, now() + @ttl))
       {:reply, {:ok, cap}, %{state | caps: caps}}
@@ -187,6 +231,8 @@ defmodule PerimetrBase.DriveDocs do
       try do
         with {:ok, {_, level}} when level in [:owner, :write] <-
                D.rights(Drive.handle(), ctx.session, id),
+             # Who may not see the older versions does not learn either who edits now.
+             {:ok, _} <- D.versions(Drive.handle(), ctx.session, id),
              [] <- editors(live(state.caps), id) do
           restore(request)
         else
@@ -201,15 +247,19 @@ defmodule PerimetrBase.DriveDocs do
     {:reply, reply, state}
   end
 
-  # Who asks for a new file, and beside which one. Only for `beside/3`.
-  def handle_call({:origin, cap}, _, state) do
+  # Who asks for a new file, and beside which one. Only for the large work of `call/3`.
+  def handle_call({:origin, cap, mode, check}, _, state) do
     key = Password.digest(cap)
 
     reply =
       try do
         with {:ok, entry} <- fetch(live(state.caps), key),
-             {:ok, _, _} <- authorize(:origin, entry),
-             do: if(mode(entry.file.name) == :view, do: {:ok, entry}, else: {:error, :conflict})
+             {:ok, _, _} <- authorize(check, entry),
+             do:
+               if(mode in [:any, mode(entry.file.name)],
+                 do: {:ok, entry},
+                 else: {:error, :conflict}
+               )
       catch
         _, _ -> {:error, :unavailable}
       end
@@ -271,7 +321,9 @@ defmodule PerimetrBase.DriveDocs do
          {:ok, user, edit} <- authorize(elem(request, 0), entry),
          :ok <- permit(elem(request, 0), edit),
          :ok <- content(request, entry.file.name),
-         {{:ok, _} = reply, caps} <- act(request, entry, user, edit, key, caps) do
+         # A copy that this makes is named in the language of its author.
+         act = fn -> act(request, entry, user, edit, key, caps) end,
+         {{:ok, _} = reply, caps} <- Locale.with_locale({entry.lang, entry.lang}, act) do
       {reply, put_in(caps[key].expires, now() + @ttl)}
     else
       # An error renews nothing, but it may leave a receipt.
@@ -309,15 +361,14 @@ defmodule PerimetrBase.DriveDocs do
     end
   end
 
-  # Recovery needs the same session and write rights to the same file and its
-  # current folder, but not the pinned descriptor. Drive checks what changed.
+  # Recovery needs the same session and write rights to the same file, but not the
+  # pinned descriptor. Drive checks what changed.
   defp authorize(op, %{session: session, file: file} = entry) when op in @recovery do
     d = Drive.handle()
 
     with {:ok, user} <- account(entry),
-         {:ok, {%{parent_id: parent}, level}} <- D.rights(d, session, file.id),
-         {:ok, {_, folder}} <- D.rights(d, session, parent) do
-      {:ok, user, entry.edit and level in [:owner, :write] and folder in [:owner, :write]}
+         {:ok, {_, level}} <- D.rights(d, session, file.id) do
+      {:ok, user, entry.edit and level in [:owner, :write]}
     end
   end
 
@@ -413,7 +464,7 @@ defmodule PerimetrBase.DriveDocs do
   # The gateway names the other user whose edits are in this upload. The peer's
   # session and rights are checked by the transaction that publishes it.
   defp act(
-         {:finish, _, id, version, total, peer},
+         {:finish, _, id, version, total, peer, silent},
          %{
            upload: %{id: id, version: version, total: total},
            file: %{version: version} = old
@@ -425,7 +476,8 @@ defmodule PerimetrBase.DriveDocs do
        ) do
     case peer(caps, key, Password.digest(peer), old) do
       {:ok, peer} ->
-        advance(DriveEditor.publish_upload(entry.session, old, total, id, peer), old, key, caps)
+        saved = DriveEditor.publish_upload(entry.session, old, total, id, peer, silent)
+        advance(saved, old, key, caps)
 
       error ->
         {error, caps}
@@ -521,7 +573,7 @@ defmodule PerimetrBase.DriveDocs do
             else: stage_recovery(plan, entry, key, caps)
 
         {:published, copy} ->
-          {replay(handle, entry, copy), caps}
+          {replay(handle, plan, entry, copy), caps}
 
         {:uncertain, upload, staged} ->
           case unpublished(handle, entry, upload, staged) do
@@ -602,7 +654,7 @@ defmodule PerimetrBase.DriveDocs do
   # The capability never follows the copy. Its upload is spent, so a repeated
   # finish cannot publish twice.
   defp act(
-         {:recovery_finish, _, id, version, total, peer},
+         {:recovery_finish, _, id, version, total, peer, silent},
          %{
            recovery:
              %{id: id, target: {:beside, %{version: version}} = target, total: total} = recovery
@@ -613,9 +665,10 @@ defmodule PerimetrBase.DriveDocs do
          caps
        ) do
     with {:ok, author} <- same_contributor(caps, key, entry, peer),
-         handle = store(entry, author, recovery.claim),
+         claim = recovery.claim && Map.put(recovery.claim, :silent, silent),
+         handle = store(entry, author, claim),
          {:ok, copy} <- D.publish(handle, entry.session, target, total, id) do
-      reply = Map.take(copy, [:version, :id, :name])
+      reply = DriveRecovery.told(copy)
       caps = record(caps, key, recovery.receipt, {:published, reply})
       {{:ok, reply}, put_in(caps[key].recovery, nil)}
     else
@@ -655,12 +708,19 @@ defmodule PerimetrBase.DriveDocs do
   end
 
   defp act({op, _}, %{file: file} = entry, user, edit, _, caps) do
+    external = match?({:ext, _}, entry.sid)
+
     info = %{
       id: file.id,
       version: file.version,
       name: file.name,
       user: to_string(user["id"]),
-      label: user["name"],
+      # Only for employees and for the person themselves: `role` is for everybody else.
+      label: if(external, do: "#{user["name"]} (#{user["client"]})", else: user["name"]),
+      own: user["name"],
+      role: Locale.with_locale({entry.lang, entry.lang}, fn -> Drive.role(external) end),
+      external: external,
+      client: user["client_id"],
       edit: edit,
       lang: entry.lang
     }
@@ -672,9 +732,11 @@ defmodule PerimetrBase.DriveDocs do
                do: {:ok, Map.put(info, :data, bytes)}
 
         :info ->
-          with {:ok, %{size: size}} <-
-                 D.open_file(Drive.handle(), entry.session, file.id, file.version),
-               do: {:ok, Map.put(info, :size, size)}
+          d = Drive.handle()
+
+          with {:ok, %{size: size}} <- D.open_file(d, entry.session, file.id, file.version),
+               {:ok, shown} <- D.shown_outside?(d, entry.session, file.id),
+               do: {:ok, info |> Map.merge(%{size: size, shown: shown}) |> spacious()}
 
         :check ->
           {:ok, info}
@@ -682,6 +744,16 @@ defmodule PerimetrBase.DriveDocs do
 
     {reply, caps}
   end
+
+  # A client without space only reads. A document that is open already goes on for a little
+  # more, see `:space`: what somebody has typed is saved.
+  defp spacious(%{external: true, edit: true} = info) do
+    if ClientRules.full?(info.user),
+      do: Map.merge(info, %{edit: false, why: {"docs.client_full", %{}}}),
+      else: info
+  end
+
+  defp spacious(info), do: info
 
   # Another live edit capability for exactly the same descriptor.
   defp peer(caps, key, other, file) do
@@ -841,13 +913,25 @@ defmodule PerimetrBase.DriveDocs do
   defp record(caps, key, receipt, outcome),
     do: update_in(caps[key].receipts, &Map.put(&1, receipt, outcome))
 
-  # The original reply, only while the copy is still visible under that name.
-  defp replay(handle, entry, %{id: id, name: name} = copy) do
+  # The original reply, only while the copy is still visible under that name. Whoever does
+  # not see it gets what the receipt says.
+  defp replay(handle, plan, entry, %{id: id} = copy) do
+    name = copy[:name]
+
     case D.rights(handle, entry.session, id) do
-      {:ok, {%{id: ^id, name: ^name}, level}} when level in [:owner, :write] -> {:ok, copy}
-      {:ok, {_, :read}} -> {:error, :forbidden}
-      {:ok, _} -> {:error, :conflict}
-      error -> error
+      {:ok, {%{name: ^name}, _}} ->
+        {:ok, copy}
+
+      {:ok, _} when name != nil ->
+        {:error, :conflict}
+
+      _ ->
+        with {:ok, {:copy, copy}} <- published(plan, entry),
+             do: {:ok, copy},
+             else: (
+               {:ok, _} -> {:error, :conflict}
+               error -> error
+             )
     end
   end
 
@@ -897,6 +981,15 @@ defmodule PerimetrBase.DriveDocs do
     end)
   end
 
+  # A peer who has only looked on since the last save. Both finishes always carry the field.
+  defp parse(%{op: op, peer: _, silent: silent} = params)
+       when op in [:finish, :recovery_finish] and is_boolean(silent) do
+    with {:ok, request} <- parse(Map.delete(params, :silent)),
+         do: {:ok, put_elem(request, 6, silent)}
+  end
+
+  defp parse(%{silent: _}), do: {:error, :invalid_input}
+
   # Only finish and recovery check a peer. Any other operation refuses one, never
   # ignores it. Recovery requests always carry the field, nil for a single author.
   defp parse(%{op: op, peer: peer} = params)
@@ -905,9 +998,9 @@ defmodule PerimetrBase.DriveDocs do
          {:ok, request} <- parse(Map.delete(params, :peer)) do
       case request do
         {:finish, cap, upload, version, total} ->
-          {:ok, {:finish, cap, upload, version, total, peer}}
+          {:ok, {:finish, cap, upload, version, total, peer, false}}
 
-        {_, _, _, _, _, nil} ->
+        request when elem(request, 5) == nil ->
           {:ok, put_elem(request, 5, peer)}
       end
     else
@@ -1025,7 +1118,7 @@ defmodule PerimetrBase.DriveDocs do
          total: total
        })
        when is_binary(cap) and is_binary(upload) and is_integer(version) and is_integer(total),
-       do: {:ok, {:recovery_finish, cap, upload, version, total, nil}}
+       do: {:ok, {:recovery_finish, cap, upload, version, total, nil, false}}
 
   defp parse(%{
          op: op,

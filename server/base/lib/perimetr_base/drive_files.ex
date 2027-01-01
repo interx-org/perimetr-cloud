@@ -9,11 +9,13 @@ defmodule PerimetrBase.DriveFiles do
   A picture is turned and cut in the browser, which encodes it anew. That needs no
   library here. The result has neither EXIF data nor a color profile (its colors are
   sRGB), a PNG keeps its transparency.
+
+  The site for people of clients shows the same pages with its own addresses, see `view/5`.
   """
   import Plug.Conn
   import PerimetrBase.HTML, only: [ht: 1, ht: 2]
-  alias PerimetrBase.{Drive, DriveEditor, DrivePages, DrivePicture, DriveRecovery, DriveStream}
-  alias PerimetrBase.{DriveWeb, Endpoint, HTML, Locale}
+  alias PerimetrBase.{ClientRules, Drive, DriveEditor, DrivePages, DrivePicture, DriveRecovery}
+  alias PerimetrBase.{DriveStream, DriveWeb, Endpoint, HTML, Locale}
   alias PerimetrDrive, as: D
 
   @text_limit 2 * 1_048_576
@@ -28,6 +30,15 @@ defmodule PerimetrBase.DriveFiles do
   @css_path Path.expand("../../priv/files.css", __DIR__)
   @external_resource @css_path
   @css File.read!(@css_path)
+
+  # Where a page asks. An address ends where the number of the file or folder begins.
+  @office %{
+    open: "/drive/open?id=",
+    content: "/drive/content",
+    download: "/drive/download?id=",
+    history: "/drive/history?id=",
+    folder: "/drive?folder="
+  }
 
   # The window of the program has its own way back, history and downloads.
   @window """
@@ -81,11 +92,7 @@ defmodule PerimetrBase.DriveFiles do
 
   def page(conn, p, nonce, csrf) do
     with {:ok, ctx} <- context(conn, p["id"]),
-         {:ok, {file, level}} <- found(ctx.session, p["id"]),
-         kind when kind != nil <- kind(file.name),
-         {:ok, %{size: size}} <- D.open_file(Drive.handle(), ctx.session, file.id, file.version),
-         write = level in [:owner, :write],
-         {:ok, content} <- content(ctx, file, kind, size, write, nonce, csrf) do
+         {:ok, content, kind} <- view(ctx, p["id"], @office, nonce, csrf) do
       content = if ctx[:key], do: content <> style(@window, nonce), else: content
       back = Locale.destination("/drive/open", p)
       html = HTML.render(:drive, content, ctx.user, ctx.organization, csrf, nonce, nil, back)
@@ -98,26 +105,52 @@ defmodule PerimetrBase.DriveFiles do
       |> send_resp(200, html)
     else
       {:error, reason} -> DriveWeb.failure(conn, reason, nonce, csrf)
-      nil -> DriveWeb.failure(conn, :unsupported, nonce, csrf)
     end
   end
 
-  # Only from here, so a picture cannot be a request to somebody else.
-  defp allow_pictures(conn) do
+  @doc """
+  The page of a file without the frame of the site: `{:ok, html, kind}`. `site` has the
+  addresses for `open`, `content`, `download`, `history` (nil without one) and `folder`. With
+  `upload` a picture is sent there in parts instead of as a whole.
+  """
+  def view(ctx, id, site, nonce, csrf) do
+    with {:ok, {file, level}} <- found(ctx.session, id),
+         kind when kind != nil <- kind(file.name),
+         {:ok, %{size: size}} <- D.open_file(Drive.handle(), ctx.session, file.id, file.version),
+         write = write(ctx, level),
+         {:ok, content} <- content(ctx, file, kind, size, write, {site, nonce, csrf}) do
+      {:ok, content, kind}
+    else
+      nil -> {:error, :unsupported}
+      error -> error
+    end
+  end
+
+  # Somebody from outside may write only while their company has room for it.
+  defp write(ctx, level) do
+    cond do
+      level not in [:owner, :write] -> false
+      ctx[:external] && ClientRules.full?(to_string(ctx.user["id"])) -> :full
+      true -> true
+    end
+  end
+
+  @doc "Only from here, so a picture cannot be a request to somebody else."
+  def allow_pictures(conn) do
     [policy] = get_resp_header(conn, "content-security-policy")
     put_resp_header(conn, "content-security-policy", policy <> "; img-src 'self'")
   end
 
-  defp content(ctx, file, :picture, size, write, nonce, csrf) do
+  defp content(ctx, file, :picture, size, write, page) do
     with {:ok, {previous, next} = beside} <- neighbours(ctx.session, file),
          :ok <- offer(ctx, for(n <- [previous, next], n != nil, do: n.id)),
          {:ok, info} <- picture_info(ctx, file, size),
-         do: {:ok, picture(file, info, beside, write, nonce, csrf)}
+         do: {:ok, picture(file, info, beside, write, page)}
   end
 
-  defp content(ctx, file, kind, size, write, nonce, csrf) do
+  defp content(ctx, file, kind, size, write, page) do
     with {:ok, data} <- if(size > @text_limit, do: {:ok, nil}, else: read(ctx, file, size)),
-         do: {:ok, text(file, kind, data, write, nonce, csrf)}
+         do: {:ok, text(file, kind, data, write, page)}
   end
 
   defp found(session, id) do
@@ -147,23 +180,23 @@ defmodule PerimetrBase.DriveFiles do
     end)
   end
 
-  defp text(file, kind, data, write, nonce, csrf) do
+  defp text(file, kind, data, right, {_, nonce, _} = page) do
     encoding = data && encoding(data)
-    write = write and encoding == "utf-8"
+    write = right == true and encoding == "utf-8"
 
     note =
       cond do
         data == nil -> ht("file.too_large", %{"size" => div(@text_limit, 1_048_576)})
         encoding != "utf-8" -> ht("file.encoding", %{"encoding" => encoding})
-        not write -> ht("file.read_only")
+        not write -> read_only(right)
         true -> nil
       end
 
     preview = kind == :markdown and data != nil
 
     """
-    #{section(file, write, nonce, csrf)} data-encoding="#{encoding}" data-view="#{if preview and not write, do: "preview", else: "source"}">
-    #{head(file, note)}
+    #{section(file, write, page)} data-encoding="#{encoding}" data-view="#{if preview and not write, do: "preview", else: "source"}">
+    #{head(file, note, page)}
     #{if data, do: body(file, preview, write)}
     </section>
     #{if data, do: ~s(<script type="text/plain" id="file-data">#{Base.encode64(data)}</script>) <> scripts(~w(markdown text), nonce)}
@@ -171,11 +204,14 @@ defmodule PerimetrBase.DriveFiles do
   end
 
   # The beginning of the page with everything that its script has to say or send.
-  defp section(file, write, nonce, csrf) do
+  defp section(file, write, {site, nonce, csrf}) do
     """
     #{style(@css, nonce)}
     <section id="file" data-id="#{h(file.id)}" data-version="#{h(file.version)}" data-page="#{page_id()}"
       data-csrf="#{h(csrf)}" #{if write, do: "data-write"}
+      data-open="#{site.open}" data-content="#{site.content}" data-download="#{site.download}"
+      data-history="#{site.history}" data-upload="#{site[:upload]}"
+      data-kept="#{ht("file.kept")}" data-rest="#{ht("file.kept_rest")}"
       data-saved="#{ht("file.saved")}" data-saving="#{ht("file.saving")}" data-unsaved="#{ht("file.unsaved")}"
       data-offline="#{ht("file.offline")}" data-lost="#{ht("file.lost")}" data-copied="#{ht("file.copied", %{"name" => "%{name}"})}"\
     """
@@ -183,13 +219,20 @@ defmodule PerimetrBase.DriveFiles do
 
   defp style(css, nonce), do: ~s(<style nonce="#{h(nonce)}">#{css}</style>)
 
-  defp head(file, note) do
+  defp read_only(:full), do: ht("docs.client_full")
+  defp read_only(_), do: ht("file.read_only")
+
+  defp head(file, note, {site, _, _}) do
+    history =
+      if site.history,
+        do: ~s(<a href="#{site.history}#{h(file.id)}" id="file-history">#{ht("file.history")}</a>)
+
     """
-    <div class="file-head"><a href="#{h(folder(file.parent_id))}">↑ #{ht("drive.folder_link")}</a>
+    <div class="file-head"><a href="#{site.folder}#{h(file.parent_id)}">↑ #{ht("drive.folder_link")}</a>
     <h1><bdi id="file-name">#{h(file.name)}</bdi></h1>
     <output id="file-state" role="status"></output>
-    <a href="/drive/history?id=#{h(file.id)}" id="file-history">#{ht("file.history")}</a>
-    <a href="/drive/download?id=#{h(file.id)}" id="file-download" download>#{ht("file.download")}</a></div>
+    #{history}
+    <a href="#{site.download}#{h(file.id)}" id="file-download" download>#{ht("file.download")}</a></div>
     #{if note, do: ~s(<p class="file-note">#{note}</p>)}
     <p class="file-note" id="file-problem" role="alert" hidden></p>
     """
@@ -266,7 +309,7 @@ defmodule PerimetrBase.DriveFiles do
     end
   end
 
-  defp picture(file, info, beside, write, nonce, csrf) do
+  defp picture(file, info, beside, right, {site, nonce, _} = page) do
     shown = is_map(info)
 
     note =
@@ -277,30 +320,30 @@ defmodule PerimetrBase.DriveFiles do
         :error ->
           ht("file.picture_bad")
 
-        %{animated: true} when write ->
+        %{animated: true} when right == true ->
           ht("file.animated")
 
-        _ when not write ->
-          ht("file.read_only")
+        _ when right != true ->
+          read_only(right)
 
         _ ->
           nil
       end
 
-    write = write and match?(%{animated: false}, info)
+    write = right == true and match?(%{animated: false}, info)
 
     """
-    #{section(file, write, nonce, csrf)} data-type="#{if shown, do: info.type}" data-failed="#{ht("file.picture_failed")}" data-silent="#{ht("file.no_answer")}">
-    #{head(file, note)}
-    <div class="file-tools" role="toolbar" aria-label="#{h(file.name)}">#{turn(beside)}#{if shown, do: zoom()}#{if write, do: tools()}</div>
-    #{if shown, do: stage(file)}
-    #{if write, do: ~s(<p class="file-hint">#{ht("file.picture_hint")}</p>)}
+    #{section(file, write, page)} data-type="#{if shown, do: info.type}" data-failed="#{ht("file.picture_failed")}" data-silent="#{ht("file.no_answer")}">
+    #{head(file, note, page)}
+    <div class="file-tools" role="toolbar" aria-label="#{h(file.name)}">#{turn(beside, site)}#{if shown, do: zoom()}#{if write, do: tools()}</div>
+    #{if shown, do: stage(file, site)}
+    #{if write, do: ~s(<p class="file-hint">#{ht(if(site.history, do: "file.picture_hint", else: "file.picture_hint_client"))}</p>)}
     </section>
     #{if shown, do: scripts(~w(picture), nonce)}
     """
   end
 
-  defp turn({previous, next}) do
+  defp turn({previous, next}, site) do
     signs = if Locale.direction() == "rtl", do: ~w(→ ←), else: ~w(← →)
 
     [{previous, "prev", "file.previous"}, {next, "next", "file.next"}]
@@ -308,7 +351,7 @@ defmodule PerimetrBase.DriveFiles do
     |> Enum.map_join(fn {{node, rel, key}, sign} ->
       if node,
         do:
-          ~s(<a class="button" rel="#{rel}" href="#{h(url(node.id))}" title="#{h(node.name)}" aria-label="#{ht(key)}">#{sign}</a>)
+          ~s(<a class="button" rel="#{rel}" href="#{site.open}#{h(node.id)}" title="#{h(node.name)}" aria-label="#{ht(key)}">#{sign}</a>)
     end)
   end
 
@@ -332,11 +375,11 @@ defmodule PerimetrBase.DriveFiles do
     do:
       ~s(<button type="button" data-tool="#{name}" title="#{ht(key)}" aria-label="#{ht(key)}">#{text}</button>)
 
-  defp stage(file) do
+  defp stage(file, site) do
     """
     <noscript><p class="file-note">#{ht("file.script")}</p></noscript>
     <div id="file-stage" tabindex="0"><div id="file-sheet">
-    <img id="file-picture" alt="#{h(file.name)}" src="/drive/content?id=#{h(file.id)}&amp;version=#{h(file.version)}">
+    <img id="file-picture" alt="#{h(file.name)}" src="#{site.content}?id=#{h(file.id)}&amp;version=#{h(file.version)}">
     <canvas id="file-canvas" role="img" aria-label="#{h(file.name)}" hidden></canvas>
     <div id="file-frame" tabindex="0" role="group" aria-label="#{ht("file.crop")}" hidden><i data-corner="nw"></i><i data-corner="ne"></i><i data-corner="sw"></i><i data-corner="se"></i></div>
     </div></div>
@@ -346,18 +389,28 @@ defmodule PerimetrBase.DriveFiles do
   # The bytes for the page above. The type is what the content is, never the name.
   def show(conn, p, nonce, csrf) do
     with {:ok, ctx} <- context(conn, p["id"]),
-         {:ok, {file, _}} <- found(ctx.session, p["id"]),
+         {:ok, conn} <- shown(conn, ctx, p) do
+      conn
+    else
+      {:error, reason} -> DriveWeb.failure(conn, reason, nonce, csrf)
+    end
+  end
+
+  @doc "Sends the bytes of a picture for a page, or an error."
+  def shown(conn, ctx, p) do
+    with {:ok, {file, _}} <- found(ctx.session, p["id"]),
          :picture <- kind(file.name),
          {version, ""} when version in 1..2_147_483_647 <- Integer.parse(p["version"] || ""),
          {:ok, open} <- D.open_file(Drive.handle(), ctx.session, file.id, version),
          {:ok, %{type: type}} <- picture_info(ctx, open, open.size) do
-      conn
-      |> put_resp_header("cache-control", "private, no-store")
-      |> put_resp_header("content-disposition", "inline")
-      |> DriveStream.download(ctx.session, open, nil, type)
+      {:ok,
+       conn
+       |> put_resp_header("cache-control", "private, no-store")
+       |> put_resp_header("content-disposition", "inline")
+       |> DriveStream.download(ctx.session, open, nil, type)}
     else
-      {:error, reason} -> DriveWeb.failure(conn, reason, nonce, csrf)
-      _ -> DriveWeb.failure(conn, :unsupported, nonce, csrf)
+      {:error, _} = error -> error
+      _ -> {:error, :unsupported}
     end
   end
 
@@ -372,7 +425,6 @@ defmodule PerimetrBase.DriveFiles do
   end
 
   defp page_id, do: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
-  defp folder(id), do: "/drive?folder=" <> id
   defp h(v), do: Phoenix.HTML.html_escape(v || "") |> Phoenix.HTML.safe_to_string()
 
   ## Saving
@@ -382,7 +434,17 @@ defmodule PerimetrBase.DriveFiles do
   def save(conn) do
     with [id] <- get_req_header(conn, "file-id"),
          {:ok, ctx} <- context(conn, id),
-         ["application/octet-stream"] <- get_req_header(conn, "content-type"),
+         {:ok, saved, conn} <- saved(conn, ctx, id, [:markdown, :text, :picture]) do
+      DriveWeb.json(conn, 200, saved)
+    else
+      {:error, reason} -> DriveWeb.upload_error(conn, reason)
+      _ -> DriveWeb.upload_error(conn, :invalid_input)
+    end
+  end
+
+  @doc "Takes the new content from a page: `{:ok, answer, conn}`. Only files of these kinds."
+  def saved(conn, ctx, id, kinds) do
+    with ["application/octet-stream"] <- get_req_header(conn, "content-type"),
          [] <- get_req_header(conn, "content-encoding"),
          [raw] <- get_req_header(conn, "file-version"),
          {version, ""} when version in 1..2_147_483_646 <- Integer.parse(raw),
@@ -390,20 +452,28 @@ defmodule PerimetrBase.DriveFiles do
          true <- D.Input.node_id?(page),
          {:ok, {file, level}} <- found(ctx.session, id),
          :ok <- if(level in [:owner, :write], do: :ok, else: {:error, :read_only}),
-         kind when kind != nil <- kind(file.name),
+         :ok <- room(ctx),
+         kind = kind(file.name),
+         :ok <- if(kind in kinds, do: :ok, else: {:error, :unsupported}),
          limit = if(kind == :picture, do: @picture_limit, else: @text_limit),
          {:ok, data, conn} <- receive_all(conn, limit, []),
          :ok <- if(valid?(kind, data), do: :ok, else: {:error, :unsupported}),
          # Each save of a picture is one that the person asked for.
          mark = if(kind != :picture, do: page),
          {:ok, saved} <- store(ctx, file, version, data, mark) do
-      DriveWeb.json(conn, 200, saved)
+      {:ok, saved, conn}
     else
-      {:error, reason} -> DriveWeb.upload_error(conn, reason)
-      nil -> DriveWeb.upload_error(conn, :unsupported)
-      _ -> DriveWeb.upload_error(conn, :invalid_input)
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_input}
     end
   end
+
+  # What was typed before the space of a client was used up is still saved, as in the editor.
+  defp room(%{external: true, user: user}) do
+    if ClientRules.over?(to_string(user["id"])), do: {:error, :client_full}, else: :ok
+  end
+
+  defp room(_), do: :ok
 
   defp valid?(:picture, data), do: DrivePicture.whole?(data)
   defp valid?(_, data), do: String.valid?(data)
@@ -442,9 +512,14 @@ defmodule PerimetrBase.DriveFiles do
   end
 
   defp beside(ctx, file, version, data) do
-    with {:ok, copy} <- DriveRecovery.copy(ctx.session, file, version, data),
-         :ok <- offer(ctx, [copy.id]),
-         do: {:ok, %{copy: copy.id, name: copy.name, version: copy.version}}
+    with {:ok, %{name: name} = copy} <- DriveRecovery.copy(ctx.session, file, version, data),
+         :ok <- offer(ctx, [copy.id]) do
+      {:ok, %{copy: copy.id, name: name, version: copy.version}}
+    else
+      # Saved where this person sees nothing. They cannot go on from that version.
+      {:ok, _} -> {:ok, %{version: version, kept: true}}
+      error -> error
+    end
   end
 
   defp current?(ctx, file, data) do

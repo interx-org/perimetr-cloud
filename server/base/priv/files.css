@@ -4,7 +4,6 @@ main.wide:has(#file) { width: 96%; padding: 1rem 0 2rem }
 .file-head h1 { font-size: 1.16rem; letter-spacing: 0; margin: 0; min-width: 8rem }
 #file-state { min-width: 7rem; text-align: end; font-weight: 600; color: var(--accent) }
 #file-state[data-kind=unsaved] { color: #912b26 }
-.file-note { margin: 0 0 .7rem; padding: .6rem .8rem; border-radius: .6rem; color: #782f08; background: #fff4df }
 .file-tabs { display: none; gap: .5rem; margin-bottom: .7rem }
 .file-tabs button { background: #e7f5f2; color: var(--accent) }
 .file-tabs [aria-pressed=true] { background: var(--accent); color: white }
@@ -30,6 +29,7 @@ main.wide:has(#file) { width: 96%; padding: 1rem 0 2rem }
   .file-panes { grid-auto-flow: row }
   [data-view=source] #file-preview, [data-view=preview] #file-source { display: none }
   #file-preview { max-height: none }
+  #file-state:empty { min-width: 0 }
 }
 .file-tools { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .7rem }
 .file-tools span:not([hidden]) { display: flex; flex-wrap: wrap; gap: .5rem }

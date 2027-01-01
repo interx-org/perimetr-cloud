@@ -127,6 +127,24 @@ defmodule PerimetrCloud.PostgresTest do
         """)
 
       assert {update, create, insert} == {false, false, true}
+
+      # An installation of an earlier release: it could not give a folder to a colleague.
+      role = "SELECT has_column_privilege('perimetr_base_qa','perimetr_drive.nodes',$1,'UPDATE')"
+      allowed? = fn column -> Postgrex.query!(conn, role, [column]).rows == [[true]] end
+
+      Postgrex.query!(
+        conn,
+        "REVOKE UPDATE(owner_id) ON perimetr_drive.nodes FROM perimetr_base_qa"
+      )
+
+      refute allowed?.("owner_id")
+
+      for _ <- 1..2 do
+        assert Postgres.permit!(state, port, ident) == :ok
+        assert allowed?.("owner_id")
+      end
+
+      for column <- ~w(id root_id workspace_id), do: refute(allowed?.(column))
       GenServer.stop(conn)
 
       # Another cluster identity, another port and a foreign listener are refused.

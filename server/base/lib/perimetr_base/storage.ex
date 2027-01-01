@@ -46,6 +46,13 @@ defmodule PerimetrBase.Storage do
         PerimetrBase.PersonnelStore.open!(Repo, fresh, &schema_digest/2)
         PerimetrBase.StructureStore.open!(Repo, fresh, &schema_digest/2)
         PerimetrBase.Computers.open!(Repo, fresh, storage.restore, &schema_digest/2)
+        if runtime.drive, do: PerimetrBase.DriveSearch.open!(Repo, fresh, &schema_digest/2)
+
+        if runtime.drive do
+          PerimetrBase.DriveGuests.open!(Repo, &schema_digest/2)
+          PerimetrBase.Clients.open!(Repo, fresh, storage.restore, &schema_digest/2)
+        end
+
         DB.run(Repo, "DELETE FROM sessions")
 
         if storage.restore do

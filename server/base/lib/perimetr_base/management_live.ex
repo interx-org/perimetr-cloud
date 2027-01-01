@@ -815,9 +815,10 @@ defmodule PerimetrBase.ManagementLive do
         </.form>
       </section>
       <section :if={@staff["id"]}><h2>{t("staff.access", %{"status" => if(@staff["active"] == 1, do: t("staff.active"), else: t("staff.blocked"))})}</h2>
+        <p>{if @staff["active"] == 1, do: t("staff.block_hint"), else: t("staff.enable_hint")}</p>
         <.form for={to_form(%{})} action={@base <> "/status"} csrf_token={@csrf} phx-submit="status">
           <input type="hidden" name="staff_version" value={@fields["staff_version"]} />
-          <input type="hidden" name="active" value={if @staff["active"] == 1, do: 0, else: 1}/><button>{if @staff["active"] == 1, do: t("staff.block"), else: t("staff.enable")}</button>
+          <input type="hidden" name="active" value={if @staff["active"] == 1, do: 0, else: 1}/><button data-confirm={if @staff["active"] == 1, do: t("staff.block_hint")}>{if @staff["active"] == 1, do: t("staff.block"), else: t("staff.enable")}</button>
         </.form>
         <.form for={to_form(%{})} id={"reset-#{@generation}"} class="fields" action={@base <> "/password"} csrf_token={@csrf} phx-submit="password">
           <input type="hidden" name="staff_version" value={@fields["staff_version"]} />

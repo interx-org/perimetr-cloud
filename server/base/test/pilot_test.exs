@@ -1,8 +1,12 @@
+Code.require_file("cloud/office_fixtures.exs", __DIR__)
+
+Code.require_file("support/firm.exs", __DIR__)
+
 defmodule PerimetrBase.PilotTest do
   use ExUnit.Case, async: false
   import Plug.Test
   import Plug.Conn
-  alias PerimetrBase.{DB, DatabaseConfig, Repo, Router, Storage}
+  alias PerimetrBase.{DB, DatabaseConfig, Firm, Repo, Router, Storage}
 
   @moduletag :tmp_dir
 
@@ -135,9 +139,12 @@ defmodule PerimetrBase.PilotTest do
 
     drive = if System.get_env("BASE_DRIVE_QA") == "1", do: ["drive.qa.initialized"], else: []
 
+    clients = if drive == [], do: [], else: ["clients.initialized"]
+
     assert Enum.map(rows("SELECT event FROM audit ORDER BY id"), & &1["event"]) ==
              drive ++
-               ~w(positions.initialized personnel.initialized structure.initialized owner.setup)
+               ~w(positions.initialized personnel.initialized structure.initialized) ++
+               clients ++ ["owner.setup"]
 
     assert [%{"count" => 1}] = rows("SELECT count(*) FROM used_codes")
     refute File.exists?(Path.join(ctx.dir, "setup.code"))
@@ -502,6 +509,8 @@ defmodule PerimetrBase.PilotTest do
     editor = get("/employees/2", admin).resp_body
     assert editor =~ ~s(action="/employees/2/password")
     assert editor =~ ~s(action="/employees/2/status")
+    assert editor =~ "отзывает его доступ к общим папкам"
+    assert editor =~ ~s(data-confirm="Блокировка)
     refute editor =~ pass
     member = sign_in("user", pass)
     page = member.resp_body
@@ -550,6 +559,9 @@ defmodule PerimetrBase.PilotTest do
     refute get("/", manager).resp_body =~ "person-peer"
     save(admin, "/employees/2/status", %{"active" => "0"})
     assert logged_out?(manager)
+    blocked_editor = get("/employees/2", admin).resp_body
+    assert blocked_editor =~ "доступ к общим папкам"
+    assert blocked_editor =~ "выдаётся заново"
   end
 
   test "invalid membership rolls back, owner immutable, password changes revoke every session",
@@ -2181,6 +2193,7 @@ defmodule PerimetrBase.PilotTest do
     {:ok, repo} = Repo.start_link(qa_schema: schema)
 
     try do
+      DB.run(Repo, "DROP SCHEMA IF EXISTS #{schema}_clients CASCADE")
       DB.run(Repo, "DROP SCHEMA IF EXISTS #{schema}_computers CASCADE")
       DB.run(Repo, "DROP SCHEMA IF EXISTS #{schema}_structure CASCADE")
       DB.run(Repo, "DROP SCHEMA IF EXISTS #{schema}_personnel CASCADE")
@@ -2500,6 +2513,12 @@ defmodule PerimetrBase.PilotTest do
       end
     end
 
+    # Somebody from outside has a page of their own, see the tests of the outside site.
+    defp docs_cap({:guest, guest}, file, version) do
+      {:ok, cap} = PerimetrBase.DriveDocs.issue(guest, file.id, version)
+      cap
+    end
+
     defp docs_cap(session, file, version) do
       page = post(session, "/drive/docs", %{"id" => file.id, "expected" => to_string(version)})
       assert page.status == 200
@@ -2709,7 +2728,7 @@ defmodule PerimetrBase.PilotTest do
       assert {200, %{"copy" => copy, "name" => name, "version" => 1}} =
                file_save(writer, b, "second")
 
-      assert name =~ ~r/\Aa_person-reader_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.md\z/
+      assert name =~ ~r/\Aa_Сотрудник_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.md\z/
       # The same once more is the same copy.
       assert {200, %{"copy" => ^copy}} = file_save(writer, b, "second")
       assert {:ok, %{bytes: "first", version: 2}} = D.download(d, owner.session, id)
@@ -2903,6 +2922,10 @@ defmodule PerimetrBase.PilotTest do
         "name" => "word.docx",
         "user" => "3",
         "label" => "person-reader",
+        "own" => "person-reader",
+        "role" => "Сотрудник",
+        "external" => false,
+        "client" => nil,
         "edit" => true,
         "lang" => "ru"
       }
@@ -3002,7 +3025,7 @@ defmodule PerimetrBase.PilotTest do
       assert %{"copy" => nil} = rpc.("converted", cap, %{})
       {:ok, taken} = D.upload(d, owner.session, root, "отчёт.DOCX", "taken")
 
-      assert %{"made" => true, "name" => "Отчёт_person-reader_" <> _, "id" => second} =
+      assert %{"made" => true, "name" => "Отчёт_Сотрудник_" <> _, "id" => second} =
                convert.(cap)
 
       assert {:ok, %{version: 1, bytes: "taken"}} = D.download(d, owner.session, taken.id)
@@ -3056,7 +3079,8 @@ defmodule PerimetrBase.PilotTest do
         end
       end
 
-      assert rpc.("info", cap, %{}) == Map.put(rpc.("check", cap, %{}), "size", byte_size(old))
+      more = %{"size" => byte_size(old), "shown" => false}
+      assert rpc.("info", cap, %{}) == Map.merge(rpc.("check", cap, %{}), more)
 
       assert rpc.("open", cap, %{}) == error.("too_large")
       assert read.(cap, byte_size(old)) == old
@@ -3390,8 +3414,9 @@ defmodule PerimetrBase.PilotTest do
            do: rpc.("recovery_finish", cap, Map.put(start, "upload", upload))
     end
 
-    defp assert_conflict_name(actual, stem, actor) do
-      prefix = stem <> "_" <> actor <> "_"
+    # Who has written a copy is in its history. The name says nobody, see Drive.role/1.
+    defp assert_conflict_name(actual, stem) do
+      prefix = stem <> "_Сотрудник_"
       assert String.starts_with?(actual, prefix)
 
       assert String.replace_prefix(actual, prefix, "") =~
@@ -3400,7 +3425,7 @@ defmodule PerimetrBase.PilotTest do
 
     defp recovery_copies(ctx) do
       rows(
-        "SELECT id,name FROM perimetr_drive.nodes WHERE workspace_id='#{ctx.schema}_1' AND name ~ '_person-(reader|worker)_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}' ORDER BY name"
+        "SELECT id,name FROM perimetr_drive.nodes WHERE workspace_id='#{ctx.schema}_1' AND name ~ '_Сотрудник_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}' ORDER BY name"
       )
     end
 
@@ -3430,7 +3455,7 @@ defmodule PerimetrBase.PilotTest do
       assert move.("word.docx", "renamed.DOCX") == 201
       reply = recover(rpc, cap, 1, edit)
       assert %{"id" => copy, "name" => filename2966} = reply
-      assert_conflict_name(filename2966, "word", "person-reader")
+      assert_conflict_name(filename2966, "word")
       assert reply == %{"ok" => true, "version" => 1, "id" => copy, "name" => reply["name"]}
       assert copy != file.id
       assert {:ok, %{parent_id: ^root}} = D.stat(d, owner.session, copy)
@@ -3442,21 +3467,21 @@ defmodule PerimetrBase.PilotTest do
       assert rpc.("begin", cap, %{"expected" => 1, "total" => 4}) == error.("conflict")
 
       assert %{"name" => filename2977} = recover(rpc, cap, 1, edit)
-      assert_conflict_name(filename2977, "word", "person-reader")
+      assert_conflict_name(filename2977, "word")
       assert {:ok, %{version: 1, bytes: ^edit}} = D.download(d, owner.session, copy)
 
       assert dav.("MKCOL", "sub/", "", []).status == 201
       assert move.("renamed.DOCX", "sub/renamed.DOCX") == 201
       {:ok, %{parent_id: sub}} = D.stat(d, owner.session, file.id)
       assert %{"id" => moved, "name" => filename2983} = recover(rpc, cap, 1, edit)
-      assert_conflict_name(filename2983, "word", "person-reader")
+      assert_conflict_name(filename2983, "word")
       assert {:ok, %{parent_id: ^sub}} = D.stat(d, owner.session, moved)
 
       # Back at the original name and place, only the head has changed.
       assert move.("sub/renamed.DOCX", "word.docx") == 201
       assert {:ok, %{version: 2}} = D.upload_version(d, owner.session, file.id, 1, other)
       assert %{"id" => last, "name" => filename2989} = recover(rpc, cap, 1, edit)
-      assert_conflict_name(filename2989, "word", "person-reader")
+      assert_conflict_name(filename2989, "word")
 
       assert {:ok, [%{version: 1}, %{version: 2}]} = D.versions(d, owner.session, file.id)
       assert {:ok, %{bytes: ^old}} = D.download(d, owner.session, file.id, 1)
@@ -3538,8 +3563,8 @@ defmodule PerimetrBase.PilotTest do
                rows("SELECT scope FROM perimetr_drive.uploads WHERE id='#{upload}'")
 
       assert is_binary(scope) and not D.Input.node_id?(scope)
-      refute get("/drive?folder=" <> root, writer).resp_body =~ "big_person-reader_"
-      refute dav.("PROPFIND", "", "", [{"depth", "1"}]).resp_body =~ "big_person-reader_"
+      refute get("/drive?folder=" <> root, writer).resp_body =~ "big_Сотрудник_"
+      refute dav.("PROPFIND", "", "", [{"depth", "1"}]).resp_body =~ "big_Сотрудник_"
       assert get("/drive/download?id=" <> upload, writer).status == 404
       assert rpc.("finish", cap, finish) == error.("conflict")
       assert rpc.("recovery_finish", owner_cap, finish) == error.("conflict")
@@ -3559,7 +3584,7 @@ defmodule PerimetrBase.PilotTest do
       {:ok, %{parent_id: sub}} = D.stat(d, owner.session, file.id)
 
       {:ok, taken} =
-        D.upload(d, owner.session, sub, "big_person-reader_2000-01-01_00-00-00.docx", "keep")
+        D.upload(d, owner.session, sub, "big_Сотрудник_2000-01-01_00-00-00.docx", "keep")
 
       # Two identical requests publish once.
       results =
@@ -3570,7 +3595,7 @@ defmodule PerimetrBase.PilotTest do
       assert [%{"id" => copy, "version" => 1, "name" => filename3098}] =
                Enum.filter(results, & &1["ok"])
 
-      assert_conflict_name(filename3098, "big", "person-reader")
+      assert_conflict_name(filename3098, "big")
 
       assert error.("conflict") in results
       assert rpc.("recovery_finish", cap, finish) == error.("conflict")
@@ -3691,7 +3716,7 @@ defmodule PerimetrBase.PilotTest do
       assert {:ok, %{version: 3}} = D.upload_version(d, owner.session, file.id, 2, old)
       assert recover(rpc, cap, 1, mine) == error.("conflict")
       assert %{"name" => filename3219} = recover(rpc, cap, 2, mine)
-      assert_conflict_name(filename3219, "word", "person-reader")
+      assert_conflict_name(filename3219, "word")
       assert length(recovery_copies(ctx)) == 2
     end
 
@@ -3752,7 +3777,7 @@ defmodule PerimetrBase.PilotTest do
       assert %{"ok" => true, "id" => first, "name" => filename3277} =
                rpc.("recovery_finish", cap, finish)
 
-      assert_conflict_name(filename3277, "word", "person-reader")
+      assert_conflict_name(filename3277, "word")
 
       assert {:ok, %{bytes: ^mine}} = D.download(d, owner.session, first)
       assert {:ok, %{version: 3, bytes: ^next}} = D.download(d, owner.session, file.id)
@@ -3790,7 +3815,7 @@ defmodule PerimetrBase.PilotTest do
       finish = stage.(4, mine, %{"request_id" => request})
       reply = rpc.("recovery_finish", cap, finish)
       assert %{"id" => copy, "name" => filename3315} = reply
-      assert_conflict_name(filename3315, "word", "person-reader")
+      assert_conflict_name(filename3315, "word")
       assert reply == %{"ok" => true, "version" => 1, "id" => copy, "name" => reply["name"]}
       assert rpc.("recovery_begin", cap, begin) == reply
       assert rpc.("save", cap, put.(5, old)) == %{"ok" => true, "version" => 6}
@@ -3843,7 +3868,7 @@ defmodule PerimetrBase.PilotTest do
       assert %{"ok" => true, "id" => other, "name" => filename3365} =
                rpc.("recovery_finish", cap, finish)
 
-      assert_conflict_name(filename3365, "word", "person-reader")
+      assert_conflict_name(filename3365, "word")
 
       assert other != copy
 
@@ -4220,9 +4245,9 @@ defmodule PerimetrBase.PilotTest do
       assert recover(rpc, peer, 2, next) == error.("conflict")
       assert recovery_copies(ctx) == []
       assert %{"name" => filename3742} = recover(rpc, cap, 2, next)
-      assert_conflict_name(filename3742, "head", "person-reader")
+      assert_conflict_name(filename3742, "head")
       assert %{"name" => filename3743} = recover(rpc, peer, 1, old)
-      assert_conflict_name(filename3743, "head", "person-worker")
+      assert_conflict_name(filename3743, "head")
 
       # The gateway may stage a recovery before it asks for the outcome.
       {file, cap, twin, peer, ask} = lost.("late.docx")
@@ -4266,14 +4291,14 @@ defmodule PerimetrBase.PilotTest do
 
       # Edits that started from the published version, alone and with a peer.
       assert %{"id" => copy, "name" => filename3786} = recover(rpc, cap, 2, next)
-      assert_conflict_name(filename3786, "late", "person-reader")
+      assert_conflict_name(filename3786, "late")
       assert {:ok, %{bytes: ^next}} = D.download(d, owner.session, copy)
       finish = stage_docs(rpc, cap, 2, next, "recovery_", %{"peer" => peer})
 
       assert %{"name" => filename3790} =
                rpc.("recovery_finish", cap, finish)
 
-      assert_conflict_name(filename3790, "late", "person-reader")
+      assert_conflict_name(filename3790, "late")
 
       # Back at the exact descriptor the grants advance. Staged later edits stay.
       finish = stage_docs(rpc, cap, 2, next, "recovery_")
@@ -4287,7 +4312,7 @@ defmodule PerimetrBase.PilotTest do
       assert %{"name" => filename3802} =
                rpc.("recovery_finish", cap, finish)
 
-      assert_conflict_name(filename3802, "late", "person-reader")
+      assert_conflict_name(filename3802, "late")
 
       assert {:ok, [%{version: 1}, %{version: 2}]} = D.versions(d, owner.session, file.id)
       assert length(docs_receipts(ctx, file)) == 1
@@ -4366,7 +4391,7 @@ defmodule PerimetrBase.PilotTest do
       {:ok, %{parent_id: sub}} = D.stat(d, owner.session, file.id)
       reply = rpc.("recovery_finish", cap, finish)
       assert %{"ok" => true, "id" => copy, "name" => filename3881} = reply
-      assert_conflict_name(filename3881, "pair", "person-reader")
+      assert_conflict_name(filename3881, "pair")
       assert {:ok, %{parent_id: ^sub}} = D.stat(d, owner.session, copy)
       assert {:ok, %{bytes: ^mixed}} = D.download(d, owner.session, copy)
 
@@ -4391,7 +4416,7 @@ defmodule PerimetrBase.PilotTest do
       assert %{"ok" => true, "name" => filename3903} =
                reply = rpc.("recovery_finish", cap, alone)
 
-      assert_conflict_name(filename3903, "pair", "person-reader")
+      assert_conflict_name(filename3903, "pair")
 
       assert rpc.("recovery_begin", cap, Map.put(single, "peer", peer)) ==
                error.("forbidden")
@@ -4453,7 +4478,7 @@ defmodule PerimetrBase.PilotTest do
         assert length(recovery_copies(ctx)) == if(submitter_saves, do: 2, else: 4)
 
         assert %{"ok" => true, "name" => filename3965} = rpc.("recovery_finish", outsider, alone)
-        assert_conflict_name(filename3965, stem, "person-worker")
+        assert_conflict_name(filename3965, stem)
 
         # The mixed edits of version 2 outlive distinct saves of both authors.
         assert rpc.("save", outsider, put.(2, old)) == %{"ok" => true, "version" => 3}
@@ -4467,7 +4492,7 @@ defmodule PerimetrBase.PilotTest do
         assert %{"ok" => true, "id" => copy, "name" => filename3977} =
                  rpc.("recovery_finish", cap, again)
 
-        assert_conflict_name(filename3977, stem, "person-reader")
+        assert_conflict_name(filename3977, stem)
 
         assert {:ok, %{bytes: ^mixed}} = D.download(d, owner.session, copy)
         assert {:ok, %{version: 5, bytes: ^old}} = D.download(d, owner.session, file.id)
@@ -4654,7 +4679,7 @@ defmodule PerimetrBase.PilotTest do
       assert recovery_receipts(ctx, file) == []
       reply = rpc.("recovery_finish", cap, finish)
       assert %{"ok" => true, "version" => 1, "id" => copy, "name" => name} = reply
-      assert_conflict_name(name, "word", "person-reader")
+      assert_conflict_name(name, "word")
       assert {:ok, %{version: 1, bytes: ^old}} = D.download(d, owner.session, file.id)
       assert {:ok, %{version: 1, bytes: ^edit}} = D.download(d, owner.session, copy)
       assert {:ok, %{parent_id: ^root}} = D.stat(d, owner.session, copy)
@@ -4681,7 +4706,7 @@ defmodule PerimetrBase.PilotTest do
       assert %{"ok" => true, "id" => second, "name" => name} =
                rpc.("recovery_finish", cap, finish)
 
-      assert_conflict_name(name, "word", "person-reader")
+      assert_conflict_name(name, "word")
       assert second != copy
       assert {:ok, [%{version: 1}, %{version: 2}]} = D.versions(d, owner.session, file.id)
       assert {:ok, %{version: 2, bytes: ^other}} = D.download(d, owner.session, file.id)
@@ -4828,7 +4853,7 @@ defmodule PerimetrBase.PilotTest do
 
       reply = rpc.("recovery_finish", cap, finish)
       assert %{"ok" => true, "id" => copy, "name" => name} = reply
-      assert_conflict_name(name, "pair", "person-worker")
+      assert_conflict_name(name, "pair")
       assert [%{"event" => event, "actor" => 2, "target" => 1}] = recovery_receipts(ctx, file)
       assert String.ends_with?(event, ".#{begin["request_id"]}.2.3.#{copy}")
 
@@ -6112,13 +6137,31 @@ defmodule PerimetrBase.PilotTest do
     @tag :drive_qa
     test "employee uploads, Finder locks and writes, browser restores and revokes", ctx do
       admin = initialize(ctx)
-      assert get("/drive", admin).status == 403
+      denied_admin = get("/drive", admin)
+      assert denied_admin.status == 403
+      assert denied_admin.resp_body =~ ~s(<a href="/">На главную</a>)
+      refute denied_admin.resp_body =~ ~s(<a href="/drive">)
+
+      anon = get("/drive")
+      assert anon.status == 303
+      assert get_resp_header(anon, "location") == ["/"]
+
       save(admin, "/offices", %{"name" => "Север"})
       save(admin, "/offices", %{"name" => "Юг"})
 
       for {login, ids} <- [{"worker", ["2", "1"]}, {"reader", ["1"]}, {"away", ["2"]}] do
         save(admin, "/employees", staff(login, ids, ctx.pass))
       end
+
+      stale_worker = sign_in("worker", ctx.pass)
+      assert get("/drive", stale_worker).status == 200
+      stop_supervised!(PerimetrBase)
+      boot(ctx)
+      after_restart = get("/drive", stale_worker)
+      assert after_restart.status == 303
+      assert get_resp_header(after_restart, "location") == ["/"]
+      assert get("/", after_restart).resp_body =~ ~s(action="/login")
+      admin = sign_in("root", ctx.pass)
 
       worker = sign_in("worker", ctx.pass)
       reader = sign_in("reader", ctx.pass)
@@ -6269,6 +6312,885 @@ defmodule PerimetrBase.PilotTest do
                    "SELECT 1 FROM perimetr_drive.#{table} WHERE workspace_id='#{ctx.schema}_1'"
                  )
       end
+    end
+
+    ## People from outside
+
+    # The number of the first person of a client.
+    @guest "1000000000001"
+
+    # A folder of an employee, and somebody from a client who sees none of it yet.
+    defp client_folder(ctx) do
+      alias PerimetrBase.Drive
+      alias PerimetrDrive, as: D
+      rpc = enable_docs(ctx)
+      {admin, worker, _, %{"root" => root} = grant} = shared_folder(ctx, ["1"])
+      save(worker, "/drive/revoke", grant)
+      %{account: @guest} = Firm.person(Firm.client("Ромашка", 1), "guest", "Ольга Ким")
+      {:ok, owner} = Drive.context(get_session(worker, "sid"))
+      guest = Firm.ctx("guest")
+      d = Drive.handle()
+      {:ok, open} = D.create_folder(d, owner.session, root, "Open")
+      {:ok, closed} = D.create_folder(d, owner.session, root, "Closed")
+      {:ok, _} = D.upload(d, owner.session, closed.id, "secret.docx", <<"PK", 3, 4>>)
+
+      %{
+        d: d,
+        rpc: rpc,
+        admin: admin,
+        worker: worker,
+        client: {:guest, guest},
+        root: root,
+        open: open.id,
+        closed: closed.id,
+        owner: owner.session,
+        guest: guest.session
+      }
+    end
+
+    @tag :drive_qa
+    test "an open document of a client takes nothing more once the right is gone", ctx do
+      alias PerimetrDrive, as: D
+      t = client_folder(ctx)
+      %{d: d, rpc: rpc, owner: owner} = t
+      bytes = <<"PK", 3, 4>>
+      error = &%{"ok" => false, "error" => &1}
+      {:ok, file} = D.upload(d, owner, t.open, "word.docx", bytes)
+      grant = &D.grant(d, owner, &1, @guest, &2)
+      revoke = &D.revoke(d, owner, &1, @guest)
+      blocked = &save(t.admin, "/employees/2/status", %{"active" => &1})
+      :ok = grant.(t.open, :write)
+
+      dav = dav_client(t.worker, t.root)
+      move = &dav.("MOVE", &1, "", [{"destination", url("/dav/" <> &2)}]).status
+      cap = docs_cap(t.client, file, 1)
+      assert %{"edit" => true} = rpc.("check", cap, %{})
+
+      ways = [
+        {fn -> revoke.(t.open) end, fn -> grant.(t.open, :write) end, "not_found"},
+        {fn -> grant.(t.open, :read) end, fn -> grant.(t.open, :write) end, "forbidden"},
+        {fn -> move.("Open/word.docx", "Closed/word.docx") end,
+         fn ->
+           # A network drive opens nothing to a client. Whoever was asked does it.
+           assert move.("Closed/word.docx", "Open/word.docx") == 403
+           way = {:move, ["Open", "word.docx"]}
+           {:ok, _} = D.path(d, owner, t.root, ["Closed", "word.docx"], way, %{shown: [@guest]})
+         end, "not_found"},
+        {fn -> D.trash(d, owner, t.open, nil) end, fn -> D.undelete(d, owner, t.open) end,
+         "not_found"}
+      ]
+
+      for {lose, give_back, reason} <- ways do
+        start = %{"expected" => 1, "total" => 4}
+        assert %{"upload" => upload} = rpc.("begin", cap, start)
+        block = %{"upload" => upload, "offset" => 0, "data" => Base.encode64(bytes)}
+        assert %{"offset" => 4} = rpc.("chunk", cap, block)
+        lose.()
+
+        for {op, extra} <- [
+              {"begin", start},
+              {"chunk", block},
+              {"finish", Map.put(start, "upload", upload)},
+              {"save", %{"expected" => 1, "data" => Base.encode64(bytes)}},
+              {"recovery_begin", start}
+            ],
+            do: assert({op, rpc.(op, cap, extra)} == {op, error.(reason)})
+
+        # Publication itself refuses, even without the check that precedes it.
+        assert {:error, _} = PerimetrBase.DriveEditor.publish_upload(t.guest, file, 4, upload)
+        assert {:error, _} = PerimetrBase.DriveRecovery.copy(t.guest, file, 7, bytes)
+        give_back.()
+        assert {:ok, %{version: 1}} = D.stat(d, owner, file.id)
+      end
+
+      # Blocked by the administrator, and back again: as before, unlike a share.
+      blocked.("0")
+
+      assert rpc.("save", cap, %{"expected" => 1, "data" => Base.encode64(bytes)}) ==
+               error.("not_found")
+
+      assert {:ok, []} = D.list(d, t.guest)
+      blocked.("1")
+      assert {:ok, {_, :write}} = D.rights(d, t.guest, t.open)
+
+      assert %{"ok" => true, "version" => 2} =
+               rpc.("save", cap, %{"expected" => 1, "data" => Base.encode64(bytes)})
+    end
+
+    @tag :drive_qa
+    test "a client with one file keeps an edit for the company and sees no neighbour", ctx do
+      alias PerimetrBase.{DriveDocs, DriveRecovery}
+      alias PerimetrDrive, as: D
+      t = client_folder(ctx)
+      %{d: d, rpc: rpc, owner: owner, guest: guest} = t
+      [old, mine, theirs] = for text <- ~w(old mine theirs), do: <<"PK", 3, 4, text::binary>>
+      {:ok, file} = D.upload(d, owner, t.closed, "word.docx", old)
+      :ok = D.grant(d, owner, file.id, @guest, :write)
+      cap = docs_cap(t.client, file, 1)
+      {:ok, _} = D.upload_version(d, owner, file.id, 1, theirs)
+      seen = D.list(d, guest, t.closed)
+
+      total = byte_size(mine)
+      start = %{"expected" => 1, "total" => total}
+      assert %{"upload" => upload} = rpc.("recovery_begin", cap, start)
+      block = %{"upload" => upload, "offset" => 0, "data" => Base.encode64(mine)}
+      assert %{"offset" => ^total} = rpc.("recovery_chunk", cap, block)
+
+      # Nothing is kept for somebody who lost the right meanwhile.
+      :ok = D.revoke(d, owner, file.id, @guest)
+      finish = Map.put(start, "upload", upload)
+      assert %{"error" => "not_found"} = rpc.("recovery_finish", cap, finish)
+      :ok = D.grant(d, owner, file.id, @guest, :write)
+      assert %{"ok" => true, "id" => copy} = reply = rpc.("recovery_finish", cap, finish)
+      assert Map.keys(reply) == ~w(id ok version)
+
+      assert {:ok, %{bytes: ^mine, name: name}} = D.download(d, owner, copy)
+      assert name =~ "word_Клиент_"
+      assert {:ok, %{bytes: ^theirs}} = D.download(d, owner, file.id)
+      assert {:error, :not_found} = D.stat(d, guest, copy)
+      assert D.list(d, guest, t.closed) == seen
+
+      # The page of ours. The same content is not kept twice, and both answers say that it
+      # is saved, without a word about the place.
+      assert {:ok, %{id: page, version: 1} = kept} =
+               DriveRecovery.copy(guest, file, 1, mine <> "2")
+
+      assert {:ok, ^kept} = DriveRecovery.copy(guest, file, 1, mine <> "2")
+      assert Map.keys(kept) == [:id, :version]
+      assert {:ok, nodes} = D.list(d, owner, t.closed)
+      assert length(nodes) == 4 and page in Enum.map(nodes, & &1.id)
+
+      # An old format gets its new file only where the client may put one.
+      {:ok, doc} = D.upload(d, owner, t.closed, "old.doc", old)
+      :ok = D.grant(d, owner, doc.id, @guest, :write)
+      assert {:ok, %{write: false, copy: nil}} = DriveRecovery.converted(guest, doc)
+      assert {:error, :forbidden} = DriveRecovery.convert(guest, doc, "docx", mine)
+      {:ok, doc} = D.upload(d, owner, t.open, "old.doc", old)
+      :ok = D.grant(d, owner, t.open, @guest, :write)
+      assert {:ok, %{write: true}} = DriveRecovery.converted(guest, doc)
+      assert {:ok, %{name: "old.docx"}} = DriveRecovery.convert(guest, doc, "docx", mine)
+
+      # Neither the history nor the names of those who edit.
+      {:guest, ctx} = t.client
+      assert {:error, :forbidden} = DriveDocs.rollback(ctx, file.id, 1, 2, true)
+      assert %{"ok" => true} = rpc.("opened", docs_cap(t.worker, %{file | version: 2}, 2), %{})
+      assert {:error, :forbidden} = DriveDocs.rollback(ctx, file.id, 1, 2, true)
+      assert {:error, _} = PerimetrBase.Drive.recipients(guest)
+    end
+
+    @tag :drive_qa
+    test "edits of an employee and a client together need the rights of both", ctx do
+      alias PerimetrDrive, as: D
+      t = client_folder(ctx)
+      %{d: d, rpc: rpc, owner: owner} = t
+      bytes = <<"PK", 3, 4>>
+      {:ok, file} = D.upload(d, owner, t.closed, "word.docx", bytes)
+      :ok = D.grant(d, owner, file.id, @guest, :write)
+      cap = docs_cap(t.worker, file, 1)
+      peer = docs_cap(t.client, file, 1)
+      start = %{"expected" => 1, "total" => 4}
+      %{"upload" => upload} = rpc.("begin", cap, start)
+      block = %{"upload" => upload, "offset" => 0, "data" => Base.encode64(bytes)}
+      %{"offset" => 4} = rpc.("chunk", cap, block)
+      finish = Map.merge(start, %{"upload" => upload, "peer" => peer})
+
+      :ok = D.grant(d, owner, file.id, @guest, :read)
+      assert %{"ok" => false} = rpc.("finish", cap, finish)
+      :ok = D.revoke(d, owner, file.id, @guest)
+      assert %{"ok" => false} = rpc.("finish", cap, finish)
+      assert {:ok, %{version: 1}} = D.stat(d, owner, file.id)
+      :ok = D.grant(d, owner, file.id, @guest, :write)
+      assert %{"ok" => true, "version" => 2} = rpc.("finish", cap, finish)
+
+      # A separate copy too, and it holds the edits of both.
+      {:ok, _} = D.upload_version(d, owner, file.id, 2, bytes)
+      both = %{"expected" => 2, "total" => 4, "peer" => peer}
+      %{"upload" => upload} = rpc.("recovery_begin", cap, both)
+      block = Map.merge(block, %{"upload" => upload, "peer" => peer})
+      %{"offset" => 4} = rpc.("recovery_chunk", cap, block)
+      :ok = D.revoke(d, owner, file.id, @guest)
+      finish = Map.put(both, "upload", upload)
+      assert %{"ok" => false} = rpc.("recovery_finish", cap, finish)
+      :ok = D.grant(d, owner, file.id, @guest, :write)
+      assert %{"ok" => true} = rpc.("recovery_finish", cap, finish)
+    end
+
+    @tag :drive_qa
+    test "a right somewhere else does not disturb a save that waits", ctx do
+      alias PerimetrBase.{Drive, DriveEditor, DriveRecovery}
+      alias PerimetrDrive, as: D
+      t = client_folder(ctx)
+      %{d: d, owner: owner, guest: guest} = t
+      save(t.admin, "/employees", staff("third", ["1"], ctx.pass))
+      {:ok, third} = Drive.context(get_session(sign_in("third", ctx.pass), "sid"))
+      {:ok, top} = D.create_folder(d, third.session, nil, "Other owner")
+      {:ok, sub} = D.create_folder(d, third.session, top.id, "Sub")
+      bytes = <<"PK", 3, 4>>
+      {:ok, file} = D.upload(d, owner, t.open, "word.docx", bytes)
+      {:ok, old} = D.upload(d, owner, t.open, "old.doc", bytes)
+      :ok = D.grant(d, owner, t.open, @guest, :write)
+
+      {:ok, %{id: upload}} =
+        D.begin_upload(DriveEditor.docs_handle(file), guest, {:version, file.id, 1}, 4)
+
+      {:ok, 4} = D.chunk(DriveEditor.docs_handle(file), guest, upload, 0, bytes)
+      {:ok, now} = DriveEditor.publish_upload(guest, file, 4, upload)
+      claim = %{version: 1, request: String.duplicate("b", 64), upload: nil, restart: false}
+
+      calls = [
+        fn -> DriveEditor.outcome(guest, file.id, upload, 1, 4) end,
+        fn -> DriveRecovery.prior(file.id, guest, nil, claim) end,
+        fn -> DriveRecovery.converted(guest, old) end,
+        fn -> DriveEditor.opened(guest, now) end
+      ]
+
+      # The answers to all of them, when `change` happened while they waited.
+      during = fn change ->
+        me = self()
+
+        holder =
+          spawn_link(fn ->
+            {:ok, _} =
+              Repo.transaction(fn ->
+                query = fn sql, args -> Repo.query!(sql, args) end
+                :ok = D.Postgres.lock(query, third.workspace)
+                send(me, :held)
+                receive do: (:go -> change.(query))
+              end)
+
+            send(me, :done)
+          end)
+
+        receive do: (:held -> :ok)
+        tasks = Enum.map(calls, &Task.async/1)
+        Process.sleep(500)
+        assert Enum.all?(tasks, &(Task.yield(&1, 0) == nil))
+        send(holder, :go)
+        receive do: (:done -> :ok)
+        Task.await_many(tasks)
+      end
+
+      put = fn node, action ->
+        &(:ok = D.Postgres.put(&1, %{workspace_id: third.workspace}, %{id: node}, @guest, action))
+      end
+
+      calm = during.(fn _ -> :ok end)
+      assert [{:ok, {:committed, _}}, {:ok, nil}, {:ok, %{write: true}}, :ok] = calm
+      for action <- [{:grant, :read}, :revoke], do: assert(during.(put.(sub.id, action)) == calm)
+
+      # The own right counts as it is once they go on.
+      gone = {:error, :not_found}
+      assert [^gone, ^gone, ^gone, {:error, _}] = during.(put.(t.open, :revoke))
+      assert during.(put.(t.open, {:grant, :write})) == calm
+    end
+
+    # Every request of a copy for one edit, as the gateway sends them.
+    defp keep_copy(rpc, cap, version, bytes, request) do
+      size = %{"expected" => version, "total" => byte_size(bytes)}
+      start = Map.put(size, "request_id", request)
+
+      with %{"upload" => upload} <- rpc.("recovery_begin", cap, start) do
+        block = %{"upload" => upload, "offset" => 0, "data" => Base.encode64(bytes)}
+        %{"ok" => true} = rpc.("recovery_chunk", cap, block)
+        rpc.("recovery_finish", cap, Map.put(size, "upload", upload))
+      end
+    end
+
+    @tag :drive_qa
+    test "the same request for a copy again is answered as saved, seen or not", ctx do
+      alias PerimetrDrive, as: D
+      t = client_folder(ctx)
+      %{d: d, rpc: rpc, owner: owner} = t
+      [old, mine, theirs] = for text <- ~w(old mine theirs), do: <<"PK", 3, 4, text::binary>>
+      request = String.duplicate("a", 64)
+      start = %{"expected" => 1, "total" => byte_size(mine), "request_id" => request}
+      copies = fn at -> Enum.count(elem(D.list(d, owner, at), 1), &(&1.name =~ "word_")) end
+
+      # Only the file, the folder to read, the folder to write.
+      for {right, shown} <- [{nil, false}, {:read, true}, {:write, true}] do
+        {:ok, %{id: folder}} = D.create_folder(d, owner, t.root, "Case-#{right}")
+        if right, do: :ok = D.grant(d, owner, folder, @guest, right)
+        {:ok, file} = D.upload(d, owner, folder, "word.docx", old)
+        :ok = D.grant(d, owner, file.id, @guest, :write)
+        cap = docs_cap(t.client, file, 1)
+        {:ok, now} = D.upload_version(d, owner, file.id, 1, theirs)
+
+        assert %{"ok" => true, "id" => copy} = answer = keep_copy(rpc, cap, 1, mine, request)
+        # A copy that is not seen has no name either.
+        assert Map.keys(answer) == if(shown, do: ~w(id name ok version), else: ~w(id ok version))
+
+        # The answer was lost. The gateway asks again, and after a restart once more.
+        assert rpc.("recovery_begin", cap, start) == answer
+        again = docs_cap(t.client, now, 2)
+        restart = Map.put(start, "original_name", "word.docx")
+        assert rpc.("restart_begin", again, restart) == answer
+
+        # What became of the copy is the business of the company.
+        {:ok, _} = D.trash(d, owner, copy, 1)
+        gone = Map.delete(answer, "name")
+        assert rpc.("recovery_begin", cap, start) == gone
+        assert rpc.("restart_begin", again, restart) == gone
+        assert copies.(folder) == 0
+
+        # Without the right to the file there is no answer at all.
+        :ok = D.revoke(d, owner, file.id, @guest)
+        reason = if right == :read, do: "forbidden", else: "not_found"
+
+        if right != :write do
+          assert %{"error" => ^reason} = rpc.("recovery_begin", cap, start)
+          assert %{"error" => ^reason} = rpc.("restart_begin", again, restart)
+        end
+      end
+    end
+
+    # The room of the editor over the real Drive. The operations in `lose` get no answer,
+    # each once and in this order. One with `:never` is not even done.
+    defp editor_room(ctx, file) do
+      state = Path.join(ctx.dir, "rooms")
+      File.mkdir_p!(state)
+      File.chmod!(state, 0o700)
+      PerimetrCloud.Office.Pending.prepare!(state)
+      registry = PerimetrCloud.Office.Registry
+
+      unless Process.whereis(registry),
+        do: start_supervised!({Registry, keys: :unique, name: registry})
+
+      lose = start_supervised!({Agent, fn -> nil end}, id: make_ref())
+      clock = start_supervised!({Agent, fn -> 1_000_000 end}, id: make_ref())
+
+      base = fn op, cap, fields ->
+        lost =
+          Agent.get_and_update(lose, fn list ->
+            case List.wrap(list) do
+              [^op | rest] -> {:answer, rest}
+              [{:never, ^op} | rest] -> {:all, rest}
+              rest -> {nil, rest}
+            end
+          end)
+
+        answer = if lost != :all, do: PerimetrBase.DriveDocs.call(op, cap, fields)
+        if lost, do: {:error, :unavailable}, else: answer
+      end
+
+      engine = %{config: fn config, key, tag -> Map.merge(config, %{key: key, tag: tag}) end}
+
+      options = %{
+        file: file,
+        state: state,
+        ticks: false,
+        now: fn -> Agent.get_and_update(clock, &{&1, &1 + 1}) end,
+        base: base,
+        engine: fn -> {:ok, engine} end,
+        force_save: fn _, _ -> :sent end,
+        departure: fn _, _, _ -> :ok end
+      }
+
+      child = Supervisor.child_spec({PerimetrCloud.Office.Room, options}, id: make_ref())
+      %{pid: start_supervised!(child), id: child.id, lose: lose, clock: clock, state: state}
+    end
+
+    defp enter(room, session, file, version) do
+      cap = docs_cap(session, file, version)
+      {:ok, sid, config} = GenServer.call(room.pid, {:start, cap})
+      :ok = GenServer.call(room.pid, {:socket, config.key, self()})
+      {:ok, _} = GenServer.call(room.pid, {:source, config.key})
+      :ok = GenServer.call(room.pid, {:polled, config.key})
+      %{sid: sid, key: config.key, ident: config.editorConfig.user.id}
+    end
+
+    defp typed(room, p), do: GenServer.call(room.pid, {:changed, p.sid})
+
+    # The engine hands over the whole document, in the name of one of its editors.
+    defp exported(room, p, data, fields \\ %{}) do
+      {:ok, parts} = PerimetrCloud.Office.Package.parts("docx", data)
+      # The engine counts in nanoseconds on the clock of the room.
+      at = Agent.get_and_update(room.clock, &{&1, &1 + 1}) * 1_000_000
+
+      export = %{
+        status: 6,
+        user: p.ident,
+        userdata: nil,
+        unchanged: false,
+        position: at,
+        data: data,
+        digest: :crypto.hash(:sha256, data),
+        parts: parts
+      }
+
+      GenServer.call(room.pid, {:export, p.key, Map.merge(export, fields)})
+    end
+
+    defp page_says(room, p), do: GenServer.call(room.pid, {:notice, p.sid})
+    defp records(room), do: length(PerimetrCloud.Office.Pending.inventory(room.state))
+
+    @tag :drive_qa
+    test "an edit of a client that was kept aside does not stay unconfirmed", ctx do
+      import PerimetrCloud.OfficeFixtures, only: [docx: 1]
+      alias PerimetrDrive, as: D
+      t = client_folder(ctx)
+      %{d: d, owner: owner} = t
+
+      for {session, name} <- [{t.worker, "a.docx"}, {t.client, "b.docx"}] do
+        {:ok, file} = D.upload(d, owner, t.closed, name, docx("start"))
+        :ok = D.grant(d, owner, file.id, @guest, :write)
+        room = editor_room(ctx, file.id)
+        p = enter(room, session, file, 1)
+        {:ok, now} = D.upload_version(d, owner, file.id, 1, docx("of the company"))
+
+        # The copy is made, but the answer to that is lost. The editor repeats it.
+        Agent.update(room.lose, fn _ -> :recovery_finish end)
+        assert typed(room, p)
+        assert exported(room, p, docx("mine")) == :error
+        assert {page_says(room, p), records(room)} == {"pending", 1}
+        assert typed(room, p)
+        assert exported(room, p, docx("mine")) == :ok
+        assert {page_says(room, p), records(room)} == {"copy", 0}
+
+        # Or the service stopped in between, and the person opens the document again.
+        Agent.update(room.lose, fn _ -> :recovery_finish end)
+        assert typed(room, p)
+        assert exported(room, p, docx("mine again")) == :error
+        assert records(room) == 1
+        :ok = stop_supervised!(room.id)
+        room = editor_room(ctx, file.id)
+        p = enter(room, session, now, 2)
+        assert {page_says(room, p), records(room)} == {"copy", 0}
+        :ok = stop_supervised!(room.id)
+        room = editor_room(ctx, file.id)
+        p = enter(room, session, now, 2)
+        assert {page_says(room, p), records(room)} == {"live", 0}
+
+        {:ok, nodes} = D.list(d, owner, t.closed)
+        assert Enum.count(nodes, &(&1.name =~ Path.rootname(name) <> "_")) == 2
+      end
+    end
+
+    @tag :drive_qa
+    test "a client with one file makes no endless copies, and the last edit waits here", ctx do
+      import PerimetrCloud.OfficeFixtures, only: [docx: 1]
+      alias PerimetrDrive, as: D
+      t = client_folder(ctx)
+      %{d: d, rpc: rpc, owner: owner, guest: guest} = t
+
+      copies = fn name ->
+        {:ok, nodes} = D.list(d, owner, t.closed)
+        for %{name: n, id: id} <- nodes, String.starts_with?(n, name <> "_"), do: id
+      end
+
+      # An old page of the same person is enough for a conflict.
+      {:ok, file} = D.upload(d, owner, t.closed, "a.docx", docx("start"))
+      :ok = D.grant(d, owner, file.id, @guest, :write)
+      room = editor_room(ctx, file.id)
+      p = enter(room, t.client, file, 1)
+      cap = docs_cap(t.client, file, 1)
+      {:ok, _} = D.upload_version(d, guest, file.id, 1, docx("own"))
+      ask = &keep_copy(rpc, cap, 1, <<"PK", 3, 4, &1>>, String.pad_leading("#{&1}", 64, "0"))
+      answers = for n <- 1..30, do: ask.(n)
+      refused = %{"ok" => false, "error" => "too_many_copies"}
+      assert {made, [^refused | _] = rest} = Enum.split(answers, 20)
+      assert Enum.all?(made, & &1["ok"]) and Enum.uniq(rest) == [refused]
+      assert length(copies.("a")) == 20
+      # Nothing of the refused ones is left on the server.
+      uploads = "SELECT id FROM perimetr_drive.uploads WHERE workspace_id='#{ctx.schema}_1'"
+      assert rows(uploads) == []
+      # What is saved stays saved.
+      assert ask.(3) == Enum.at(answers, 2)
+
+      # The last edit waits on the server, one for a person and a file.
+      for text <- ~w(one two two) do
+        assert typed(room, p)
+        # After a pause the server asks for a save, which this export answers.
+        Agent.update(room.clock, &(&1 + 3_000))
+        send(room.pid, :autosave)
+        %{auto: %{nonce: nonce}} = :sys.get_state(room.pid).rooms[p.key]
+        assert exported(room, p, docx(text), %{userdata: nonce}) == :ok
+        assert {page_says(room, p), records(room)} == {"copies", 1}
+      end
+
+      assert length(copies.("a")) == 20
+
+      # Until an employee has thrown one away. Nobody has to type anything for it.
+      before = copies.("a")
+      {:ok, _} = D.trash(d, owner, hd(before), 1)
+      Agent.update(room.clock, &(&1 + 30_000))
+      send(room.pid, :sweep)
+      assert {page_says(room, p), records(room)} == {"copy", 0}
+      assert [made] = copies.("a") -- before
+      assert {:ok, data} = D.read_chunk(d, owner, made, 1, 0, D.block_size())
+      assert data == docx("two")
+
+      # The same for a text.
+      {:ok, text} = D.upload(d, owner, t.closed, "b.md", "start")
+      :ok = D.grant(d, owner, text.id, @guest, :write)
+      {:ok, _} = D.upload_version(d, guest, text.id, 1, "own")
+      keep = &PerimetrBase.DriveRecovery.copy(guest, text, 1, "text #{&1}")
+      for n <- 1..20, do: assert({:ok, %{version: 1}} = keep.(n))
+      assert {:error, :too_many_copies} = keep.(21)
+      assert {:ok, _} = keep.(20)
+      assert length(copies.("b")) == 20
+    end
+
+    @tag :drive_qa
+    test "the work of an employee does not wait for a client who lost the right", ctx do
+      import PerimetrCloud.OfficeFixtures, only: [docx: 1]
+      alias PerimetrDrive, as: D
+      t = client_folder(ctx)
+      %{d: d, owner: owner} = t
+
+      # The client only looked on, or typed something that no save has confirmed.
+      for {name, typed} <- [{"a.docx", false}, {"b.docx", true}] do
+        {:ok, file} = D.upload(d, owner, t.closed, name, docx("start"))
+        :ok = D.grant(d, owner, file.id, @guest, :write)
+        room = editor_room(ctx, file.id)
+        a = enter(room, t.worker, file, 1)
+        b = enter(room, t.client, file, 1)
+        assert a.key == b.key
+        assert typed(room, a)
+        if typed, do: assert(typed(room, b))
+        :ok = D.revoke(d, owner, file.id, @guest)
+        mine = docx("work of the employee")
+        # The engine names whom it likes, also the one who has gone.
+        user = if typed, do: a.ident, else: b.ident
+        result = exported(room, a, mine, %{status: 2, user: user})
+        {:ok, nodes} = D.list(d, owner, t.closed)
+        copies = for n <- nodes, String.starts_with?(n.name, Path.rootname(name) <> "_"), do: n
+        assert {:ok, %{version: 1}} = D.stat(d, owner, file.id)
+
+        if typed do
+          # Nobody can tell their edits apart, so they are kept until both are here.
+          assert {result, copies, records(room)} == {:error, [], 1}
+        else
+          assert {result, records(room)} == {:ok, 0}
+          assert [%{id: copy, name: name}] = copies
+          assert name =~ "Сотрудник"
+          assert {:ok, %{bytes: ^mine}} = D.download(d, owner, copy)
+        end
+
+        :ok = stop_supervised!(room.id)
+        room = editor_room(ctx, file.id)
+        a = enter(room, t.worker, file, 1)
+        assert page_says(room, a) == if(typed, do: "await_peer", else: "live")
+        :ok = stop_supervised!(room.id)
+      end
+    end
+
+    @tag :drive_qa
+    test "an earlier save without an answer does not wait for that client either", ctx do
+      import PerimetrCloud.OfficeFixtures, only: [docx: 1]
+      alias PerimetrDrive, as: D
+      t = client_folder(ctx)
+      %{d: d, owner: owner} = t
+
+      # The Drive has not begun, has begun but not published, or has published.
+      for {name, lost, now} <- [
+            {"a.docx", [never: :begin], 1},
+            {"b.docx", [{:never, :finish}, :outcome], 1},
+            {"c.docx", [:finish, :outcome], 2}
+          ] do
+        {:ok, file} = D.upload(d, owner, t.closed, name, docx("start"))
+        :ok = D.grant(d, owner, file.id, @guest, :write)
+        room = editor_room(ctx, file.id)
+        a = enter(room, t.worker, file, 1)
+        b = enter(room, t.client, file, 1)
+        assert a.key == b.key
+        assert typed(room, a)
+        Agent.update(room.lose, fn _ -> lost end)
+        assert exported(room, a, docx("one"), %{user: b.ident}) == :error
+        assert records(room) == 1
+        :ok = D.revoke(d, owner, file.id, @guest)
+        assert typed(room, a)
+        assert exported(room, a, docx("one and two"), %{status: 2}) == :ok
+        assert records(room) == 0
+
+        {:ok, nodes} = D.list(d, owner, t.closed)
+        copies = for n <- nodes, String.starts_with?(n.name, Path.rootname(name) <> "_"), do: n
+        assert Enum.all?(copies, &(&1.name =~ "Сотрудник"))
+        texts = for %{id: id} <- copies, {:ok, %{bytes: x}} = D.download(d, owner, id), do: x
+        assert {:ok, %{version: ^now}} = D.stat(d, owner, file.id)
+        {:ok, %{bytes: head}} = D.download(d, owner, file.id)
+
+        if now == 1 do
+          assert head == docx("start")
+          assert Enum.sort(texts) == Enum.sort([docx("one"), docx("one and two")])
+        else
+          # Both still had the right when this was published.
+          assert {head, texts} == {docx("one"), [docx("one and two")]}
+        end
+
+        :ok = stop_supervised!(room.id)
+        room = editor_room(ctx, file.id)
+        a = enter(room, t.worker, %{file | version: now}, now)
+        assert page_says(room, a) == "live"
+        :ok = stop_supervised!(room.id)
+      end
+    end
+
+    # What a new room says to somebody who opens the file, and how many records stay.
+    defp opened_again(ctx, session, file, version \\ 1) do
+      room = editor_room(ctx, file.id)
+      p = enter(room, session, %{file | version: version}, version)
+      seen = {page_says(room, p), records(room)}
+      :ok = stop_supervised!(room.id)
+      seen
+    end
+
+    @tag :drive_qa
+    test "what somebody typed last before they left goes to whoever gets the folder", ctx do
+      import PerimetrCloud.OfficeFixtures, only: [docx: 1]
+      alias PerimetrBase.{Drive, DriveEditor}
+      alias PerimetrDrive, as: D
+      t = client_folder(ctx)
+      %{d: d, owner: owner} = t
+      save(t.admin, "/employees", staff("third", ["1"], ctx.pass))
+      save(t.admin, "/employees", staff("fourth", ["1"], ctx.pass))
+      heir = sign_in("third", ctx.pass)
+      {:ok, heir_ctx} = Drive.context(get_session(heir, "sid"))
+      colleague = sign_in("fourth", ctx.pass)
+      {:ok, %{user: %{"id" => fourth}}} = Drive.context(get_session(colleague, "sid"))
+      :ok = D.grant(d, owner, t.root, to_string(fourth), :write)
+      :ok = D.grant(d, owner, t.open, @guest, :write)
+
+      # Alone, with the client who typed too, and a save that the Drive has done already.
+      files =
+        for {name, both, lost, version} <- [
+              {"alone.docx", false, [], 1},
+              {"both.docx", true, [], 1},
+              {"done.docx", false, [:finish, :outcome], 2}
+            ] do
+          {:ok, file} = D.upload(d, owner, t.open, name, docx("start"))
+          room = editor_room(ctx, file.id)
+          a = enter(room, t.worker, file, 1)
+          assert typed(room, a)
+          if both, do: assert(typed(room, enter(room, t.client, file, 1)))
+          Agent.update(room.lose, fn _ -> lost end)
+          {file, room, a, both, version}
+        end
+
+      for {_, room, a, _, 2} <- files, do: exported(room, a, docx("last words"))
+      save(t.admin, "/employees/2/status", %{"active" => "0"})
+
+      for {_, room, a, _, 1} <- files,
+          do: assert(exported(room, a, docx("last words"), %{status: 2}) == :error)
+
+      for {_, room, _, _, _} <- files, do: :ok = stop_supervised!(room.id)
+      # Closed to everybody until the owner of Base has decided.
+      assert {:ok, []} = D.list(d, t.guest)
+      assert {:ok, []} = D.list(d, heir_ctx.session)
+
+      to = %{"to" => to_string(heir_ctx.user["id"]), "agree" => "1"}
+      {:ok, _} = Firm.admin(["folders", t.root, "transfer"], to)
+      waiting = length(files)
+
+      for {file, _, _, both, version} <- files do
+        # It is not for the client and not for a colleague, though both can edit here.
+        assert opened_again(ctx, colleague, file, version) == {"live", waiting}
+        if both, do: assert(opened_again(ctx, t.client, file) == {"live", waiting})
+      end
+
+      for {{file, _, _, both, version}, n} <- Enum.with_index(files, 1) do
+        notice = if version == 1, do: "copy", else: "live"
+        assert opened_again(ctx, heir, file, version) == {notice, waiting - n}
+        assert opened_again(ctx, heir, file, version) == {"live", waiting - n}
+        assert {:ok, %{version: ^version}} = D.stat(d, heir_ctx.session, file.id)
+        {:ok, nodes} = D.list(d, heir_ctx.session, t.open)
+        stem = Path.rootname(file.name) <> "_"
+        copies = for node <- nodes, String.starts_with?(node.name, stem), do: node
+
+        if version == 1 do
+          assert [%{id: copy, name: name}] = copies
+          assert name =~ "Сотрудник"
+          assert {:ok, %{bytes: bytes}} = D.download(d, heir_ctx.session, copy)
+          assert bytes == docx("last words")
+          # The history tells an employee whose work it is.
+          {:ok, %{versions: [%{author: author, coauthors: others}]}} =
+            DriveEditor.history(heir_ctx, copy, nil)
+
+          names = Enum.join([author | others], ", ")
+          assert names =~ "worker"
+          assert names =~ "Ольга Ким" == both
+        else
+          assert copies == []
+        end
+      end
+
+      # Whoever left comes back to nothing.
+      save(t.admin, "/employees/2/status", %{"active" => "1"})
+      {:ok, back} = Drive.context(get_session(sign_in("worker", ctx.pass), "sid"))
+      assert {:ok, []} = D.list(d, back.session)
+    end
+
+    @tag :drive_qa
+    test "what a client typed last waits for them, whatever closed the document", ctx do
+      import PerimetrCloud.OfficeFixtures, only: [docx: 1]
+      alias PerimetrBase.Drive
+      alias PerimetrDrive, as: D
+      t = client_folder(ctx)
+      %{d: d, owner: owner} = t
+      save(t.admin, "/employees", staff("third", ["1"], ctx.pass))
+      {:ok, third} = Drive.context(get_session(sign_in("third", ctx.pass), "sid"))
+      :ok = D.grant(d, owner, t.open, @guest, :write)
+      person = &({:ok, _} = Firm.admin(["people", @guest, "status"], %{"active" => &1}))
+      [%{"id" => client}] = rows("SELECT id FROM #{ctx.schema}_clients.clients")
+
+      client =
+        &({:ok, _} = Firm.admin(["clients", client, "status"], %{"active" => &1, "agree" => "1"}))
+
+      ways = [
+        {fn -> person.("0") end, fn -> person.("1") end},
+        {fn -> client.("0") end, fn -> client.("1") end},
+        # Closed with the owner of the folder, and open again with the next one.
+        {fn -> save(t.admin, "/employees/2/status", %{"active" => "0"}) end,
+         fn ->
+           to = %{"to" => to_string(third.user["id"]), "agree" => "1"}
+           {:ok, _} = Firm.admin(["folders", t.root, "transfer"], to)
+         end}
+      ]
+
+      for {{close, open}, n} <- Enum.with_index(ways) do
+        {:ok, file} = D.upload(d, owner, t.open, "file#{n}.docx", docx("start"))
+        guest = {:guest, Firm.ctx("guest")}
+        cap = docs_cap(guest, file, 1)
+        room = editor_room(ctx, file.id)
+        p = enter(room, guest, file, 1)
+        assert typed(room, p)
+        close.()
+        assert {:error, _} = PerimetrBase.DriveDocs.call(:check, cap)
+        assert GenServer.call(room.pid, {:auth, p.sid}) == :error
+        assert exported(room, p, docx("last words"), %{status: 2}) == :error
+        assert records(room) == 1
+        :ok = stop_supervised!(room.id)
+        open.()
+        guest = {:guest, Firm.ctx("guest")}
+        assert opened_again(ctx, guest, file) == {"copy", 0}
+        {:guest, %{session: session}} = guest
+        {:ok, nodes} = D.list(d, session, t.open)
+        assert [%{id: copy}] = for(x <- nodes, x.name =~ "file#{n}_Клиент", do: x)
+        assert {:ok, %{bytes: bytes}} = D.download(d, session, copy)
+        assert bytes == docx("last words")
+        assert {:ok, %{version: 1}} = D.stat(d, session, file.id)
+      end
+    end
+
+    ## Their rights and the service
+
+    defp guest_rights(ctx) do
+      rows("""
+      SELECT node_id, account_id, access_level FROM perimetr_drive_guests.rights
+      WHERE workspace_id='#{ctx.schema}_1' ORDER BY 1, 2
+      """)
+    end
+
+    defp restart(ctx) do
+      stop_supervised!(PerimetrBase)
+      boot(ctx)
+    end
+
+    @tag :drive_qa
+    test "an earlier installation gains the table of rights and keeps all else", ctx do
+      alias PerimetrDrive, as: D
+      {_, worker, _, %{"root" => root}} = shared_folder(ctx, ["1"])
+      {:ok, %{session: s}} = PerimetrBase.Drive.context(get_session(worker, "sid"))
+      {:ok, _} = D.upload(PerimetrBase.Drive.handle(), s, root, "a.txt", "text")
+      all = fn -> for t <- ~w(nodes versions grants), do: rows("SELECT * FROM perimetr_drive.#{t}
+        WHERE workspace_id='#{ctx.schema}_1' ORDER BY 1, 2, 3") end
+      before = all.()
+      DB.run(Repo, "DROP SCHEMA perimetr_drive_guests CASCADE")
+      there = fn -> rows("SELECT 1 FROM pg_namespace WHERE nspname='perimetr_drive_guests'") end
+
+      # An update that is interrupted in the middle leaves nothing behind.
+      digest = &Base.encode16(:crypto.hash(:sha256, &1 <> &2), case: :lower)
+
+      assert {:error, :stopped} =
+               Repo.transact(fn ->
+                 :ok = PerimetrBase.DriveGuests.open!(Repo, digest)
+                 assert [_] = there.()
+                 {:error, :stopped}
+               end)
+
+      assert there.() == []
+      restart(ctx)
+      assert [_] = there.()
+      assert all.() == before
+      reader = sign_in("reader", ctx.pass)
+      assert get("/drive?folder=" <> root, reader).resp_body =~ "a.txt"
+
+      # The application has no more rights than it needs, and none on the Drive itself.
+      assert [%{"create" => false, "delete" => false}] =
+               rows("""
+               SELECT has_schema_privilege('perimetr_drive','CREATE') AS create,
+                 has_table_privilege('perimetr_drive.nodes','DELETE') AS delete
+               """)
+
+      restart(ctx)
+      assert all.() == before
+    end
+
+    @tag :drive_qa
+    test "rights from outside stay with a restart and are those of a restored copy", ctx do
+      alias PerimetrBase.Drive
+      alias PerimetrDrive, as: D
+      t = client_folder(ctx)
+      :ok = D.grant(t.d, t.owner, t.open, @guest, :write)
+      kept = guest_rights(ctx)
+      assert [%{"access_level" => "write", "account_id" => @guest}] = kept
+      restart(ctx)
+      assert guest_rights(ctx) == kept
+
+      stop_supervised!(PerimetrBase)
+      code = provision(ctx.dir)
+      File.touch!(Path.join(ctx.dir, "RESTORE"))
+      boot(ctx)
+      assert guest_rights(ctx) == kept
+
+      session = fn login ->
+        {:ok, %{session: session}} =
+          Drive.context(get_session(sign_in(login, ctx.pass), "sid"))
+
+        session
+      end
+
+      # A restored copy lets nobody in. The administrator switches everyone on again.
+      pass = random()
+      save(get("/"), "/recover", %{"code" => code, "password" => pass})
+      admin = sign_in("root", pass)
+
+      enable = fn id ->
+        save(admin, "/employees/#{id}/password", %{"password" => ctx.pass})
+        save(admin, "/employees/#{id}/status", %{"active" => "1"})
+      end
+
+      assert {:error, _} = PerimetrBase.Clients.login("guest", Firm.password(), "203.0.113.7")
+      {:ok, _} = Firm.admin(["people", @guest, "password"], %{"password" => ctx.pass})
+      {:ok, _} = Firm.admin(["people", @guest, "status"], %{"active" => "1"})
+      {:ok, sid} = PerimetrBase.Clients.login("guest", ctx.pass, "203.0.113.7")
+      {:ok, %{session: guest}} = Drive.context({:ext, sid})
+      assert {:ok, []} = D.list(t.d, guest)
+      assert {:error, :not_found} = D.stat(t.d, guest, t.open)
+      enable.(2)
+      assert {:ok, {_, :write}} = D.rights(t.d, guest, t.open)
+      assert {:error, :not_found} = D.stat(t.d, guest, t.closed)
+
+      # What was taken back after the copy was made has to be taken back once more.
+      owner = session.("worker")
+      assert {:ok, [%{level: :write}]} = D.openings(t.d, owner, @guest)
+      :ok = D.revoke(t.d, owner, t.open, @guest)
+      assert {:error, :not_found} = D.stat(t.d, guest, t.open)
+    end
+
+    @tag :drive_qa
+    test "a changed definition of the rights stops the start", ctx do
+      change =
+        "ALTER TABLE perimetr_drive_guests.rights DROP CONSTRAINT rights_access_level_check"
+
+      DB.run(Repo, change)
+      stop_supervised!(PerimetrBase)
+      started = start_supervised(child(ctx))
+      # All tests share the table. Whatever the answer is, they get a new one.
+      if match?({:error, _}, started), do: inspect_schema(ctx)
+      DB.run(Repo, "DROP SCHEMA perimetr_drive_guests CASCADE")
+      assert {:error, _} = started
+      stop_supervised!(Repo)
+      boot(ctx)
     end
   end
 end

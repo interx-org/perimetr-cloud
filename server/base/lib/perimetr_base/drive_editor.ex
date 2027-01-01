@@ -1,6 +1,6 @@
 defmodule PerimetrBase.DriveEditor do
   @moduledoc false
-  alias PerimetrBase.{DB, Drive, DriveRender, DriveSlots, Gate, Repo}
+  alias PerimetrBase.{ClientRules, DB, Drive, DriveRender, DriveSlots, Gate, Repo}
   alias PerimetrDrive, as: D
   alias PerimetrDrive.Postgres
 
@@ -52,10 +52,11 @@ defmodule PerimetrBase.DriveEditor do
   # The same guarantees for staged blocks. Sealing, append, audit and receipt
   # share one transaction, so a rejected publication leaves the upload staged.
   # The upload may also hold edits of a peer, {web session, account ID}. The peer
-  # must still be able to write this file when the version is appended.
-  def publish_upload(session, file, total, upload, peer \\ nil) do
+  # must still be able to write this file when the version is appended. `silent` says that
+  # they have not changed anything since the last save.
+  def publish_upload(session, file, total, upload, peer \\ nil, silent \\ false) do
     target = {:version, file.id, file.version}
-    D.publish(handle({:staged, file, upload, peer}), session, target, total, upload)
+    D.publish(handle({:staged, file, upload, peer, silent}), session, target, total, upload)
   end
 
   # The whole content from a page of ours. The mark names that page, so that the
@@ -111,9 +112,7 @@ defmodule PerimetrBase.DriveEditor do
   # still holds this upload. Without proof either way the answer is a conflict.
   def outcome(session, id, upload, expected, total) do
     Postgres.transaction(Repo, fn query ->
-      with {:ok, p} <- Drive.current_principal(Repo, session),
-           :ok <- Postgres.lock(query, p.workspace_id),
-           {:ok, ^p} <- Drive.current_principal(Repo, session),
+      with {:ok, p} <- Drive.locked_person(query, session),
            {%{kind: :file} = file, level} when level in [:owner, :write] <-
              Postgres.node(query, p, id) do
         find_outcome(query, p, file, upload, expected + 1, total)
@@ -149,8 +148,7 @@ defmodule PerimetrBase.DriveEditor do
   # The version a person starts from, in the transaction that finds it current.
   def opened(session, %{id: id} = file) do
     Postgres.transaction(Repo, fn query ->
-      with {:ok, p} <- Drive.current_principal(Repo, session),
-           :ok <- Postgres.lock(query, p.workspace_id),
+      with {:ok, p} <- Drive.locked_person(query, session),
            {^file, level} when level in [:owner, :write] <- Postgres.node(query, p, id) do
         event = opened_event(p.workspace_id, id)
         1 = DB.audit(Repo, String.to_integer(p.account_id), event, file.version)
@@ -224,8 +222,19 @@ defmodule PerimetrBase.DriveEditor do
   end
 
   def names(accounts) do
-    sql = "SELECT name FROM users WHERE id = ANY($1::bigint[]) ORDER BY name, id"
+    sql = "SELECT name FROM #{everyone()} u WHERE id = ANY($1::bigint[]) ORDER BY name, id"
     for %{"name" => name} <- DB.rows(Repo, sql, [accounts]), do: name
+  end
+
+  # Only employees read what comes from here, so a person of a client has their real name
+  # and that of the client.
+  defp everyone do
+    clients = DB.clients_schema!(Repo)
+
+    """
+    (SELECT id,name FROM users UNION ALL SELECT p.id,p.name || ' (' || c.name || ')'
+     FROM #{clients}.people p JOIN #{clients}.clients c ON c.id=p.client_id)
+    """
   end
 
   # What the audit knows about the versions from + 1 to last, by version.
@@ -234,7 +243,7 @@ defmodule PerimetrBase.DriveEditor do
       DB.rows(
         Repo,
         """
-        SELECT a.target, a.utc, u.name FROM audit a LEFT JOIN users u ON a.actor = u.id
+        SELECT a.target, a.utc, u.name FROM audit a LEFT JOIN #{everyone()} u ON a.actor = u.id
         WHERE a.event = $1 AND a.target > $2 AND a.target <= $3
         """,
         [event(workspace, id), from, last]
@@ -269,7 +278,13 @@ defmodule PerimetrBase.DriveEditor do
 
   defp opened_event(workspace, id), do: Enum.join(["drive.docs.opened", workspace, id], ".")
 
-  defp handle(file), do: %{Drive.handle({Repo, file}, __MODULE__) | store: __MODULE__}
+  defp handle(file) do
+    %{
+      Drive.handle({Repo, file}, __MODULE__)
+      | store: __MODULE__,
+        outside: PerimetrBase.ClientEdits
+    }
+  end
 
   defp writable(s, id, version) do
     with true <- D.Input.node_id?(id) and version in 1..2_147_483_647,
@@ -397,12 +412,14 @@ defmodule PerimetrBase.DriveEditor do
   # rename a node without changing its head between rights and publication.
   defdelegate interface(), to: Drive
   def current_principal({Repo, _}, session), do: Drive.current_principal(Repo, session)
+  def active_account({Repo, _}, workspace, id), do: Drive.active_account(Repo, workspace, id)
 
   def transaction({Repo, expected}, fun) do
     Postgres.transaction(Repo, fn query -> fun.({query, expected}) end)
   end
 
   def lock({query, _}, workspace), do: Postgres.lock(query, workspace)
+  def hosts({query, _}, principal), do: Postgres.hosts(query, principal)
   def node({query, _}, principal, id), do: Postgres.node(query, principal, id)
   def covering({query, _}, principal, file), do: Postgres.covering(query, principal, file)
 
@@ -439,14 +456,16 @@ defmodule PerimetrBase.DriveEditor do
     end
   end
 
-  def append({query, {:staged, expected, upload, peer}}, principal, file, bytes) do
+  def append({query, {:staged, expected, upload, peer, silent}}, principal, file, bytes) do
     if expected == file, do: check_peer!(query, principal, file, peer)
 
     if superseded?(principal, file.id, upload, file.version) do
       :stale
     else
       with :ok <- append({query, expected}, principal, file, bytes),
-           do: receipt(principal, file.id, upload, file.version + 1, peer)
+           :ok <- receipt(principal, file.id, upload, file.version + 1, peer) do
+        helped(principal, file, bytes, if(silent, do: nil, else: peer))
+      end
     end
   end
 
@@ -466,14 +485,24 @@ defmodule PerimetrBase.DriveEditor do
          do: attribute(principal, file.id, file.version + 1)
   end
 
+  # The Drive tells about the work of whoever submits it, and knows nobody else.
+  defp helped(_, _, _, nil), do: :ok
+  defp helped(%{account_id: same}, _, _, {_, same}), do: :ok
+
+  defp helped(principal, file, bytes, {_, account}) do
+    size = with {:blob, _, size} <- bytes, do: size
+    size = if is_binary(size), do: byte_size(size), else: size
+    ClientRules.helped(principal, file, "edit", size, account)
+  end
+
   # Runs under the workspace lock and the shared settings lock of the publication,
   # so neither the peer's rights nor its session can change before the commit.
   # Drive's append has no result for a refusal. Roll back as Postgres.transaction does.
   defp check_peer!(_, _, _, nil), do: :ok
 
   defp check_peer!(query, %{workspace_id: workspace}, file, {session, account}) do
-    with {:ok, %{active: true, member: true, workspace_id: ^workspace, account_id: ^account} = p} <-
-           Drive.current_principal(Repo, session),
+    with {:ok, %{workspace_id: ^workspace, account_id: ^account} = p} <-
+           Drive.person(query, session),
          {^file, level} when level in [:owner, :write] <- Postgres.node(query, p, file.id) do
       :ok
     else
@@ -506,6 +535,29 @@ defmodule PerimetrBase.DriveEditor do
     :ok
   end
 
+  @doc "Notes which transfer has made this version, in the transaction that adds it."
+  def brought(_, _, nil), do: :ok
+
+  def brought(principal, node, upload) do
+    event = brought_event(principal.workspace_id, upload) <> node.id
+    1 = DB.audit(Repo, String.to_integer(principal.account_id), event, node.version)
+    :ok
+  end
+
+  @doc "The file and the version that this transfer of this person has made, or `nil`."
+  def brought(ctx, upload) do
+    prefix = brought_event(ctx.workspace, upload)
+    sql = "SELECT event, target FROM audit WHERE starts_with(event,$1) AND actor=$2 LIMIT 1"
+
+    with [%{"event" => event, "target" => version}] <-
+           DB.rows(Repo, sql, [prefix, ctx.user["id"]]),
+         do: {String.replace_prefix(event, prefix, ""), version},
+         else: (_ -> nil)
+  end
+
+  defp brought_event(workspace, upload),
+    do: Enum.join(["drive.brought", workspace, upload, ""], ".")
+
   defp event(workspace, id), do: "drive.edit." <> workspace <> "." <> id
 
   # The seal in the same transaction spends the upload, so each has one receipt
@@ -515,6 +567,13 @@ defmodule PerimetrBase.DriveEditor do
     actor = String.to_integer(principal.account_id)
     1 = DB.audit(Repo, actor, receipt_event(principal.workspace_id, id, upload), version)
     1 = DB.audit(Repo, actor, coauthor_event(principal, id, upload, peer), version)
+    :ok
+  end
+
+  # The first version of a separate copy, with work of somebody else in it.
+  def with_coauthor(principal, id, request, account) do
+    event = coauthor_event(principal, id, request, {nil, account})
+    1 = DB.audit(Repo, String.to_integer(principal.account_id), event, 1)
     :ok
   end
 
@@ -565,18 +624,12 @@ defmodule PerimetrBase.DriveEditor do
   defp superseded_event(workspace, id, upload),
     do: Enum.join(["drive.docs.superseded", workspace, id, upload], ".")
 
+  @doc "Who has made these versions of a file: the `author`, the `time` and the `coauthors`."
+  def authors(_, _, []), do: %{}
+
   def authors(ctx, file, versions) do
     # Called only after Drive.versions has authorized these version numbers.
-    %{rows: rows} =
-      Repo.query!(
-        """
-        SELECT a.target, u.name FROM audit a JOIN users u ON a.actor = u.id
-        WHERE a.event = $1 AND a.target = ANY($2::bigint[])
-        """,
-        [event(ctx.workspace, file.id), Enum.map(versions, & &1.version)],
-        log: false
-      )
-
-    Map.new(rows, fn [version, name] -> {version, name} end)
+    {first, last} = versions |> Enum.map(& &1.version) |> Enum.min_max()
+    facts(ctx.workspace, file.id, first - 1, last)
   end
 end

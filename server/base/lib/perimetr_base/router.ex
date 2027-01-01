@@ -13,7 +13,9 @@ defmodule PerimetrBase.Router do
     Office,
     Password,
     RuntimeConfig,
-    Storage
+    Storage,
+    Clients,
+    ClientsWeb
   }
 
   @parser Plug.Parsers.init(parsers: [:urlencoded], length: 32_768)
@@ -263,6 +265,12 @@ defmodule PerimetrBase.Router do
       {:ok, :logout} ->
         conn |> configure_session(drop: true) |> redirect("/", nil)
 
+      # What was asked for is there already.
+      {:ok, {:saved, location, id, notice}} ->
+        if inline?(conn),
+          do: json(conn, 200, %{saved: true, id: to_string(id)}),
+          else: redirect(conn, location, notice)
+
       {:ok, {:saved, location, id}} ->
         if inline?(conn),
           do: json(conn, 200, %{saved: true, id: to_string(id)}),
@@ -295,6 +303,12 @@ defmodule PerimetrBase.Router do
           retry_employee(conn, path, params, csrf, nonce, status, notice)
         end
 
+      {:error, reason}
+      when method == "POST" and hd(path) in ["clients", "people", "folders"] and
+             (reason in [:invalid, :login_taken, :name_taken, :consent, :reset] or
+                (is_tuple(reason) and elem(reason, 0) == :owner_active)) ->
+        retry_clients(conn, path, params, csrf, nonce, reason)
+
       {:error, {:organization, field}} ->
         if inline?(conn),
           do: json(conn, 422, %{error: :invalid, field: field}),
@@ -308,6 +322,7 @@ defmodule PerimetrBase.Router do
       {:error, reason}
       when reason in [
              :has_offices,
+             :has_clients,
              :has_members,
              :has_staff,
              :linked,
@@ -379,6 +394,36 @@ defmodule PerimetrBase.Router do
     end
   end
 
+  # The same for a form about clients.
+  defp retry_clients(conn, path, params, csrf, nonce, reason) do
+    sid = get_session(conn, "sid")
+
+    result =
+      DB.transaction(fn db, settings ->
+        user = if settings["phase"] == "active", do: Accounts.current(db, sid)
+        unless user["role"] == "owner", do: DB.reject(db, :forbidden)
+        {ClientsWeb.retry(db, path, params), user, settings["organization"]}
+      end)
+
+    case result do
+      {:ok, {{back, page, typed}, user, org}} ->
+        content = ClientsWeb.content(page, csrf, typed)
+
+        notice =
+          case reason do
+            {name, who} -> {"error", PerimetrBase.I18n.t("notice.#{name}", %{"name" => who})}
+            :reset -> "client_reset"
+            name -> Atom.to_string(name)
+          end
+
+        html = HTML.render(:retry, content, user, org, csrf, nonce, notice, back)
+        conn |> put_resp_content_type("text/html") |> send_resp(422, html)
+
+      {:error, reason} ->
+        error(conn, if(reason in [:missing, :invalid], do: 404, else: 403))
+    end
+  end
+
   defp page(_, phase, nil, [], _) when phase in ["setup", "recover", "active"],
     do: {:entry, phase}
 
@@ -400,6 +445,11 @@ defmodule PerimetrBase.Router do
     {:audit, DB.rows(db, "SELECT * FROM audit ORDER BY id DESC LIMIT 500")}
   end
 
+  defp page(db, _, %{"role" => "owner"}, ["clients" | _] = path, params) do
+    unless Gate.drive?(), do: DB.reject(db, :missing)
+    {:clients, ClientsWeb.page(db, path, params)}
+  end
+
   defp page(db, _, _, _, _), do: DB.reject(db, :forbidden)
 
   defp submit(db, phase, nil, [phase], p, _) when phase in ["setup", "recover"],
@@ -410,6 +460,13 @@ defmodule PerimetrBase.Router do
   defp submit(db, "active", user, ["logout"], _, sid), do: Accounts.logout(db, user, sid)
   defp submit(db, "active", user, ["password"], p, _), do: Accounts.personal(db, user, p)
   defp submit(db, "active", user, ["computers", id], _, _), do: Computers.revoke!(db, user, id)
+
+  defp submit(db, "active", %{"role" => "owner"} = user, [kind | _] = path, p, _)
+       when kind in ["clients", "people", "folders"] do
+    unless Gate.drive?(), do: DB.reject(db, :missing)
+    Clients.save(db, user, path, p)
+  end
+
   defp submit(db, "active", %{"role" => "owner"}, path, p, _), do: Office.save(db, path, p)
   defp submit(db, _, _, _, _, _), do: DB.reject(db, :forbidden)
 

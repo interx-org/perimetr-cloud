@@ -31,6 +31,63 @@ defmodule PerimetrCloud.Office.Http do
     end
   end
 
+  @doc """
+  One request whose answer is passed on in parts, however long it is. `fun` gets
+  `{:start, status, headers}` and then each `{:data, data}`, with what it returned
+  before. It returns `{:cont, acc}`, or `{:halt, acc}` for an answer that nobody wants
+  any more. The result is `{:ok, acc}` only for a whole answer, else `{:error, acc}`.
+  """
+  def stream(socket, method, path, headers, body, acc, fun) do
+    options = [mode: :passive, transport_opts: [timeout: @timeout]]
+
+    case connect(socket, options) do
+      {:ok, conn} ->
+        try do
+          case Mint.HTTP.request(conn, method, path, headers, body) do
+            {:ok, conn, ref} -> parts(conn, ref, nil, acc, fun)
+            {:error, _, _} -> {:error, acc}
+          end
+        after
+          Mint.HTTP.close(conn)
+        end
+
+      _ ->
+        {:error, acc}
+    end
+  end
+
+  # The next part is read when the last one has gone out, so a slow reader holds the
+  # engine up and not our memory.
+  defp parts(conn, ref, status, acc, fun) do
+    {next, responses} =
+      case Mint.HTTP.recv(conn, 0, @timeout) do
+        {:ok, conn, responses} -> {conn, responses}
+        {:error, _, _, responses} -> {nil, responses}
+      end
+
+    case Enum.reduce_while(responses, {:more, status, acc}, &part(&1, &2, ref, fun)) do
+      {:more, status, acc} when next != nil -> parts(next, ref, status, acc, fun)
+      {:done, acc} -> {:ok, acc}
+      answer -> {:error, elem(answer, tuple_size(answer) - 1)}
+    end
+  end
+
+  defp part({:status, ref, status}, {:more, nil, acc}, ref, _), do: {:cont, {:more, status, acc}}
+
+  defp part({:headers, ref, headers}, {:more, status, acc}, ref, fun) when is_integer(status),
+    do: go(fun.({:start, status, headers}, acc), :started)
+
+  defp part({:data, ref, data}, {:more, :started, acc}, ref, fun),
+    do: go(fun.({:data, data}, acc), :started)
+
+  defp part({:done, ref}, {:more, :started, acc}, ref, _), do: {:halt, {:done, acc}}
+  # Headers after the body say nothing that a browser gets.
+  defp part({:headers, ref, _}, {:more, :started, _} = so_far, ref, _), do: {:cont, so_far}
+  defp part(_, {:more, _, acc}, _, _), do: {:halt, {:error, acc}}
+
+  defp go({:cont, acc}, status), do: {:cont, {:more, status, acc}}
+  defp go({:halt, acc}, _), do: {:halt, {:error, acc}}
+
   def header(headers, name), do: for({^name, value} <- headers, do: value)
 
   defp connect(socket, options) do
