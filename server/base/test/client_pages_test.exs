@@ -18,8 +18,18 @@ defmodule PerimetrBase.ClientPagesTest do
     Map.merge(Firm.staff(), %{schema: schema, dir: dir, admin: enter("root")})
   end
 
+  test "the menu names the clients only where they have a way in from outside", c do
+    link = ~s(<a href="/clients">Клиенты</a>)
+    refute c.admin.resp_body =~ link
+
+    before = :persistent_term.get(PerimetrCloud.External, nil)
+    :persistent_term.put(PerimetrCloud.External, "https://docs.example.org")
+    on_exit(fn -> :persistent_term.put(PerimetrCloud.External, before) end)
+    assert get("/manage", c.admin).resp_body =~ link
+    refute enter("maria").resp_body =~ link
+  end
+
   test "without clients there is only the place for the first one", c do
-    assert c.admin.resp_body =~ ~s(<a href="/clients">Клиенты</a>)
     page = get("/clients", c.admin)
     assert page.status == 200
     assert plain(page) =~ "Клиентов пока нет"

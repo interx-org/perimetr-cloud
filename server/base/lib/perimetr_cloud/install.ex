@@ -434,7 +434,7 @@ defmodule PerimetrCloud.Systemd do
       Type=oneshot
       UMask=0077
       Nice=10
-      ExecStart=#{program}/perimetr copy
+      ExecStart=#{program}/perimetr copy --nightly
       """,
       """
       [Unit]

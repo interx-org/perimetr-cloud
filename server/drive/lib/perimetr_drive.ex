@@ -204,11 +204,15 @@ defmodule PerimetrDrive do
   defp object(d, p, node, n) do
     with :ok <- version(n) do
       case d.store.fetch(d.tx, p, node, n) do
-        nil -> {:error, :not_found}
+        nil -> missing(node, n)
         bytes -> {:ok, bytes}
       end
     end
   end
+
+  # Of the versions that are older than a day only one an hour is kept.
+  defp missing(%{version: head}, v) when v < head, do: {:error, :version_gone}
+  defp missing(_, _), do: {:error, :not_found}
 
   @block 1_048_576
   @max_size 1_099_511_627_776
@@ -228,11 +232,11 @@ defmodule PerimetrDrive do
            {v, pin} = wanted(which, n),
            :ok <- version(v),
            :ok <- current(d, p, n, v, pin),
-           size when is_integer(size) <- d.store.size(d.tx, p, n, v) do
+           {size, _} when is_integer(size) <- {d.store.size(d.tx, p, n, v), n} do
         pin = if v == n.version, do: pin(d, p, n, v), else: pin
         {:ok, Map.merge(%{n | version: v}, %{size: size, pin: pin})}
       else
-        nil -> {:error, :not_found}
+        {nil, n} -> missing(n, elem(wanted(which, n), 0))
         error -> error
       end
     end)
@@ -996,18 +1000,40 @@ defmodule PerimetrDrive do
     if d.outside, do: d.outside.moved(p, node, new), else: :ok
   end
 
-  # A move that opens something to somebody from outside needs an employee who knows it:
-  # `shown` has the accounts that they were told. Neither a network drive nor the program
-  # can ask, so from there it is refused. A new name in the same folder opens nothing, and
-  # neither does a file that is saved by putting a new one in the place of the old one.
-  defp seen_through(_, _, %{parent_id: same}, %{parent_id: same, kind: :file}, _), do: {:ok, []}
+  # A move by which somebody from outside sees more than before, or may change what they only
+  # read, needs an employee who knows it: `shown` has the accounts that they were told. Neither
+  # a network drive nor the program can ask, so from there it is refused. A new name in the
+  # same folder opens nothing, and neither does a program that saves a file.
   defp seen_through(_, _, %{parent_id: same}, %{id: same}, _), do: {:ok, []}
 
   defp seen_through(d, p, node, place, c) do
-    e = consequences(d, p, node, place)
-    new = Enum.uniq(for %{account_id: account} <- e.gain ++ e.names, do: account)
-    if new -- (c[:shown] || []) == [], do: {:ok, new}, else: {:error, :new_viewers}
+    if saved?(d, p, node, place) do
+      {:ok, []}
+    else
+      e = consequences(d, p, node, place)
+      raised = for %{before: :read, after: :write} = person <- e.change, do: person
+      new = accounts(e.gain ++ e.names)
+
+      if accounts(e.gain ++ e.names ++ raised) -- (c[:shown] || []) == [],
+        do: {:ok, new},
+        else: {:error, :new_viewers}
+    end
   end
+
+  defp accounts(people), do: people |> Enum.map(& &1.account_id) |> Enum.uniq()
+
+  # Programs save by putting a new file in the place of the old one. Most write it beside that
+  # one, and macOS in a folder that it makes there for this: "a.docx.sb-1f2e3d4c-AbCdEf".
+  defp saved?(_, _, %{parent_id: same}, %{parent_id: same, kind: :file}), do: true
+
+  defp saved?(d, p, node, %{kind: :file, parent_id: folder, name: name}) do
+    case d.store.above(d.tx, p, node) do
+      [%{parent_id: ^folder, name: side} | _] -> String.starts_with?(side, name <> ".sb-")
+      _ -> false
+    end
+  end
+
+  defp saved?(_, _, _, _), do: false
 
   defp names(d, p, own, place, inside) do
     line = Enum.reverse([place | d.store.above(d.tx, p, place)])

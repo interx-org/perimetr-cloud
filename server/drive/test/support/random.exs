@@ -90,9 +90,11 @@ defmodule DriveQA.Random do
 
   defp grow(s, kind) do
     # Deeper trees and not too many entries in one place.
-    folder = s |> live(&(not &1.file)) |> Enum.sort_by(fn _ -> :rand.uniform() end) |> hd()
+    folder =
+      s |> live(&(not &1.file)) |> Enum.sort_by(fn _ -> :rand.uniform() end) |> List.first()
 
-    if session = owner(s, folder) do
+    # Every folder may be in the bin.
+    if session = folder && owner(s, folder) do
       {s, name} = name(s)
       log({kind, folder, name})
 
@@ -178,10 +180,12 @@ defmodule DriveQA.Random do
     told = D.move_preview(s.d, session, id, to, given)
     way = {:move, path(s, to) ++ List.wrap(name)}
 
-    # Without knowing who is new nobody can do it, and nothing changes by the attempt.
+    # Without knowing who sees more or may change more nobody can do it, and nothing changes
+    # by the attempt.
     new =
       with {:ok, t} <- told,
-           do: for(%{account_id: a} <- t.gain ++ t.names, do: a),
+           raised = for(%{before: :read, after: :write} = person <- t.change, do: person),
+           do: for(%{account_id: a} <- t.gain ++ t.names ++ raised, do: a),
            else: (_ -> [])
 
     saved = other != nil and s.m.nodes[other].parent == node.parent

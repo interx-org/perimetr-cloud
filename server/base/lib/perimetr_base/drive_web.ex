@@ -20,6 +20,7 @@ defmodule PerimetrBase.DriveWeb do
     Password
   }
 
+  alias PerimetrCloud.Office.Rooms
   alias PerimetrDrive, as: D
 
   # Values for the messages of refusals.
@@ -222,6 +223,9 @@ defmodule PerimetrBase.DriveWeb do
     case reason do
       :not_found ->
         {404, "drive.missing"}
+
+      :version_gone ->
+        {410, "drive.version_gone"}
 
       r when r in [:forbidden, :unauthorized, :anonymous] ->
         {403, "drive.forbidden"}
@@ -556,7 +560,7 @@ defmodule PerimetrBase.DriveWeb do
        <a href="#{h(folder_url(n.parent_id))}">↑ #{ht("drive.folder_link")}</a><h1>#{h(n.name)}</h1>
        #{DriveAccess.marks(ctx, [n], people).(n)}#{edit_form(n, csrf, right in [:owner, :write])}
        #{DriveAccess.links(ctx, n, right, people)}#{DriveAccess.waiting(ctx, people, csrf, n.id)}
-       <section><h2>#{ht("drive.current", %{"version" => n.version})}</h2>#{rows}#{more}#{all}</section>
+       <section><h2>#{ht("drive.current", %{"version" => n.version})}</h2><p class="path">#{ht("drive.hourly")}</p>#{rows}#{more}#{all}</section>
        #{if upload, do: "<section>" <> upload <> trash_form(n, csrf) <> "</section>"}
        """}
     end
@@ -655,11 +659,12 @@ defmodule PerimetrBase.DriveWeb do
         {"trash", _} ->
           D.trash(d, s, p["id"], number(p["expected"]))
 
+        # An open document of that person is to know at once.
         {"grant", _} ->
-          D.grant(d, s, root, p["target"], %{"read" => :read, "write" => :write}[p["role"]])
+          with :ok <- D.grant(d, s, root, p["target"], level(p["role"])), do: Rooms.recheck()
 
         {"revoke", _} ->
-          D.revoke(d, s, root, p["target"])
+          with :ok <- D.revoke(d, s, root, p["target"]), do: Rooms.recheck()
 
         {"disconnect", _} ->
           D.device(d, s, root, :disconnect)
@@ -684,6 +689,8 @@ defmodule PerimetrBase.DriveWeb do
   end
 
   defp dispatch(_, _, _, _, _), do: {:error, :not_found}
+
+  defp level(role), do: %{"read" => :read, "write" => :write}[role]
 
   # The only way back to an older version, for the desktop client and the browser.
   defp rollback(ctx, %{"id" => id, "source" => s, "expected" => e} = p) do

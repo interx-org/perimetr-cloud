@@ -274,7 +274,7 @@ defmodule PerimetrCloud.Office.RoomTest do
 
   test "a launch that never connects ends, a connected one does not", ctx do
     {:ok, sid, config} = start(ctx, Drive.grant(ctx.drive, "f1", "7"))
-    tick(ctx, 179_000, :sweep)
+    tick(ctx, 59_000, :sweep)
     assert the(ctx, config.key)
     tick(ctx, 1_000, :sweep)
     refute the(ctx, config.key)
@@ -284,6 +284,277 @@ defmodule PerimetrCloud.Office.RoomTest do
     p = open(ctx, "7")
     tick(ctx, 181_000, :sweep)
     assert the(ctx, p.key)
+  end
+
+  test "a slow line is no reason to end a launch while its page is there", ctx do
+    {:ok, sid, config} = start(ctx, Drive.grant(ctx.drive, "f1", "7"))
+
+    for _ <- 1..15 do
+      tick(ctx, 50_000, :sweep)
+      assert ask(ctx, {:notice, sid}) == "live"
+    end
+
+    # Nobody else's question counts.
+    tick(ctx, 50_000, :sweep)
+    assert ask(ctx, {:notice, "stranger"}) == "denied"
+    tick(ctx, 10_000, :sweep)
+    refute the(ctx, config.key)
+  end
+
+  # The page of somebody whose editor is not there asks on, also for files of the document.
+  defp waits(ctx, sid, ms) do
+    for _ <- 1..div(ms, 5_000) do
+      tick(ctx, 5_000, :sweep)
+      assert ask(ctx, {:notice, sid}) == "live"
+      assert {:ok, _} = ask(ctx, {:auth, sid})
+    end
+  end
+
+  defp comes(ctx, user, opts \\ []),
+    do: start(ctx, Drive.grant(ctx.drive, ctx[:doc] || "f1", user, opts))
+
+  test "an editor that is not there keeps nobody else out for longer than three minutes", ctx do
+    client = [external: true]
+
+    for {first, other} <- [{client, []}, {[], client}, {[], []}] do
+      {:ok, sid, config} = comes(ctx, "7", first)
+      waits(ctx, sid, 175_000)
+      assert comes(ctx, "8", other) == {:error, :unavailable}
+      waits(ctx, sid, 5_000)
+      assert {:ok, next, %{editorConfig: %{mode: "edit"}} = again} = comes(ctx, "8", other)
+      refute again.key == config.key
+      # The page reads that it has to open the document again, and may no more.
+      assert ask(ctx, {:notice, sid}) == "denied"
+      assert ask(ctx, {:auth, sid}) == :error
+      assert ask(ctx, {:again, sid}) == :error
+      # The new one has as much time.
+      waits(ctx, next, 175_000)
+      assert comes(ctx, "9") == {:error, :unavailable}
+      assert {version(ctx), pending(ctx)} == {1, []}
+      kill(ctx)
+    end
+  end
+
+  test "a slow editor keeps its document as long as nobody else needs it", ctx do
+    {:ok, sid, config} = comes(ctx, "7")
+    waits(ctx, sid, 900_000)
+    # A reader does not.
+    assert {:ok, _, %{editorConfig: %{mode: "view"}}} = comes(ctx, "8", edit: false)
+    assert ask(ctx, {:notice, sid}) == "live"
+    ask(ctx, {:socket, config.key, ctx.me})
+    assert ask(ctx, {:changed, sid})
+    # Now it is there, and the other one joins it.
+    assert {:ok, _, again} = comes(ctx, "8")
+    assert again.key == config.key
+  end
+
+  test "the PDF form of an editor that is not there is free for somebody else, too", ctx do
+    pdf_file(ctx)
+    {:ok, sid, _} = comes(ctx, "7")
+    assert {:ok, _, %{editorConfig: %{mode: "view"}}} = comes(ctx, "8")
+    waits(ctx, sid, 180_000)
+    assert {:ok, _, %{editorConfig: %{mode: "edit"}}} = comes(ctx, "8")
+  end
+
+  test "nobody gets more time by opening the document again", ctx do
+    again = fn sid, _ ->
+      {:ok, next, _} = ask(ctx, {:again, sid})
+      next
+    end
+
+    anew = fn user ->
+      fn sid, client ->
+        assert ask(ctx, {:farewell, sid}) == :ok
+        {:ok, next, _} = comes(ctx, user, external: true, client: client)
+        next
+      end
+    end
+
+    # The editor was there for a moment, and then the document was opened anew.
+    seen = fn sid, client ->
+      {:ok, key} = ask(ctx, {:auth, sid})
+      ask(ctx, {:socket, key, ctx.me})
+      ask(ctx, {:done, key})
+      {:ok, next, _} = comes(ctx, "1", external: true, client: client)
+      next
+    end
+
+    # With the button, from the Drive, and by two people of one client in turn.
+    for {open, client} <- [{again, 1}, {anew.("1"), 1}, {anew.("2"), 1}, {seen, 1}] do
+      {:ok, sid, _} = comes(ctx, "1", external: true, client: client)
+
+      sid =
+        Enum.reduce(1..3, sid, fn _, sid ->
+          waits(ctx, sid, 50_000)
+          open.(sid, client)
+        end)
+
+      waits(ctx, sid, 25_000)
+      assert comes(ctx, "8") == {:error, :unavailable}
+      waits(ctx, sid, 5_000)
+      assert {:ok, _, %{editorConfig: %{mode: "edit"}}} = comes(ctx, "8")
+      kill(ctx)
+    end
+  end
+
+  test "only the time without an editor counts, and it is forgotten", ctx do
+    {:ok, sid, config} = comes(ctx, "7")
+    waits(ctx, sid, 120_000)
+    ask(ctx, {:socket, config.key, ctx.me})
+    tick(ctx, 5_000, :sweep)
+    tick(ctx, 100_000, :sweep)
+    ask(ctx, {:done, config.key})
+
+    # Two minutes were used up before, and not the time with an editor.
+    {:ok, sid, _} = comes(ctx, "7")
+    waits(ctx, sid, 50_000)
+    assert comes(ctx, "8") == {:error, :unavailable}
+    waits(ctx, sid, 15_000)
+    assert ask(ctx, {:farewell, sid}) == :ok
+    {:ok, sid, _} = comes(ctx, "8")
+    ask(ctx, {:farewell, sid})
+    for _ <- 1..40, do: tick(ctx, 5_000, :sweep)
+
+    {:ok, sid, _} = comes(ctx, "7")
+    waits(ctx, sid, 175_000)
+    assert comes(ctx, "8") == {:error, :unavailable}
+  end
+
+  test "who leaves before the editor is there leaves the document free", ctx do
+    {:ok, sid, config} = start(ctx, Drive.grant(ctx.drive, "f1", "7"))
+    assert ask(ctx, {:farewell, sid}) == :ok
+    # The engine has never heard of this document.
+    refute_receive {:force_save, _, _}, 20
+    # A window that stays goes on.
+    assert the(ctx, config.key)
+    refute open(ctx, "8").key == config.key
+    assert ask(ctx, {:notice, sid}) == "denied"
+    assert version(ctx) == 1
+  end
+
+  test "the same page may leave and come with the same grant", ctx do
+    cap = Drive.grant(ctx.drive, "f1", "7")
+    {:ok, sid, config} = start(ctx, cap)
+    ask(ctx, {:farewell, sid})
+    assert {:ok, _, again} = start(ctx, cap)
+    refute again.key == config.key
+    assert Drive.live(ctx.drive) == [cap]
+  end
+
+  ## An editor that never came to life
+
+  test "the page opens the document again at once, and nothing is left of the first try", ctx do
+    # Before the editor was connected, and after.
+    for open <- [&start(ctx, Drive.grant(ctx.drive, "f1", &1)), &connected(ctx, &1)] do
+      {:ok, sid, config} = open.("7")
+      assert {:ok, next, again} = ask(ctx, {:again, sid})
+      refute again.key == config.key
+      refute again.editorConfig.user.id == config.editorConfig.user.id
+      assert again.editorConfig.mode == "edit"
+      assert ask(ctx, {:auth, sid}) == :error
+      assert ask(ctx, {:notice, sid}) == "denied"
+      assert ask(ctx, {:auth, next}) == {:ok, again.key}
+      assert {length(Drive.live(ctx.drive)), version(ctx), pending(ctx)} == {1, 1, []}
+
+      # It works like any other, and the next person finds it connected.
+      ask(ctx, {:socket, again.key, ctx.me})
+      assert ask(ctx, {:changed, next})
+      assert open(ctx, "8").key == again.key
+      ask(ctx, {:done, again.key})
+    end
+  end
+
+  defp connected(ctx, user) do
+    p = open(ctx, user)
+    {:ok, p.sid, p.config}
+  end
+
+  test "trying again beside a colleague ends nothing for them", ctx do
+    a = open(ctx, "7")
+    change(ctx, a)
+    {:ok, sid, config} = start(ctx, Drive.grant(ctx.drive, "f1", "8"))
+    assert config.key == a.key
+    assert {:ok, next, again} = ask(ctx, {:again, sid})
+    assert again.key == a.key
+    refute again.editorConfig.user.id == config.editorConfig.user.id
+    assert auth(ctx, a) == {:ok, a.key}
+    assert ask(ctx, {:auth, next}) == {:ok, a.key}
+    assert [{first, _}, {second, _}] = the(ctx, a.key).users
+    assert {first, second} == {a.ident, again.editorConfig.user.id}
+
+    # The engine tells that the first try has left. That is nobody's work.
+    gone = config.editorConfig.user.id
+    ask(ctx, {:left, a.key, gone, a.ident})
+    assert notice(ctx, a) == "saving"
+    tick(ctx, 3_000)
+    assert export(ctx, a, docx("one"), nonce: asked(a)) == :ok
+    assert {version(ctx), pending(ctx), Drive.copies(ctx.drive)} == {2, [], []}
+  end
+
+  test "the one who came first may try again too", ctx do
+    a = open(ctx, "7")
+    b = open(ctx, "8")
+    assert {:ok, _, again} = ask(ctx, {:again, a.sid})
+    assert again.key == b.key
+    assert auth(ctx, b) == {:ok, b.key}
+    change(ctx, b)
+    tick(ctx, 3_000)
+    assert export(ctx, b, docx("one"), nonce: asked(b)) == :ok
+    assert version(ctx) == 2
+  end
+
+  test "whoever has typed here is not opened again", ctx do
+    p = open(ctx, "7")
+    change(ctx, p)
+    assert ask(ctx, {:again, p.sid}) == {:error, :unavailable}
+    assert auth(ctx, p) == {:ok, p.key}
+    autosaved(ctx, p, docx("one"))
+    assert ask(ctx, {:again, p.sid}) == {:error, :unavailable}
+    assert auth(ctx, p) == {:ok, p.key}
+
+    # Nor beside the unsaved work of somebody who has left.
+    a = open(ctx, "8")
+    change(ctx, a)
+    ask(ctx, {:done, p.key})
+    b = open(ctx, "7")
+    c = open(ctx, "8")
+    change(ctx, b)
+    {:ok, nonce} = ask(ctx, {:left, b.key, b.ident, c.ident})
+    assert {:error, :unavailable} = ask(ctx, {:again, c.sid})
+    assert auth(ctx, c) == {:ok, c.key}
+    assert export(ctx, b, docx("two"), nonce: nonce) == :ok
+  end
+
+  test "without the right there is no second try", ctx do
+    {:ok, sid, config} = start(ctx, Drive.grant(ctx.drive, "f1", "7"))
+    Drive.revoke(ctx.drive, the(ctx, config.key).writer)
+    assert ask(ctx, {:again, sid}) == :error
+    assert ask(ctx, {:again, "stranger"}) == :error
+  end
+
+  test "a reader tries again as well", ctx do
+    p = open(ctx, "7", edit: false)
+    assert {:ok, next, again} = ask(ctx, {:again, p.sid})
+    refute again.key == p.key
+    assert again.editorConfig.mode == "view"
+    assert ask(ctx, {:auth, next}) == {:ok, again.key}
+    assert length(Drive.live(ctx.drive)) == 1
+  end
+
+  test "trying again makes no second copy of the work that waited", ctx do
+    p = open(ctx, "7")
+    change(ctx, p)
+    Drive.next(ctx.drive, :finish, {:error, :failed})
+    Drive.next(ctx.drive, :outcome, {:error, :failed})
+    assert export(ctx, p, docx("lost")) == :error
+    assert length(pending(ctx)) == 1
+    kill(ctx)
+    Drive.replace(ctx.drive, "f1", docx("outside"))
+    {:ok, sid, _} = start(ctx, Drive.grant(ctx.drive, "f1", "7"))
+    assert length(Drive.copies(ctx.drive)) == 1
+    assert {:ok, next, _} = ask(ctx, {:again, sid})
+    assert {:ok, _, _} = ask(ctx, {:again, next})
+    assert {length(Drive.copies(ctx.drive)), pending(ctx)} == {1, []}
   end
 
   test "a viewer may reconnect for a minute; an editor is never dropped by that", ctx do
@@ -1063,8 +1334,7 @@ defmodule PerimetrCloud.Office.RoomTest do
     Drive.next(ctx.drive, :recovery_begin, List.duplicate({:error, :too_many_copies}, 3))
     # Half of the space for records is taken already.
     other = Path.join(Pending.dir(ctx.dir), "big.incomplete")
-    File.mkdir_p!(Pending.dir(ctx.dir))
-    File.chmod!(Pending.dir(ctx.dir), 0o700)
+    PerimetrCloud.Files.mkdir!(Pending.dir(ctx.dir))
     {:ok, file} = :file.open(other, [:write, :raw])
     {:ok, _} = :file.position(file, 1024 * 1_048_576)
     :ok = :file.truncate(file)
@@ -1942,7 +2212,7 @@ defmodule PerimetrCloud.Office.RoomTest do
   test "a PDF is edited, saved and closed like the other formats", ctx do
     pdf_file(ctx)
     p = open(ctx, "7")
-    assert %{documentType: "pdf", document: %{fileType: "pdf"}} = p.config
+    assert %{documentType: "pdf", document: %{fileType: "pdf", isForm: false}} = p.config
     assert %{edit: true, download: false} = p.config.document.permissions
     assert p.config.editorConfig.mode == "edit"
     assert note(p) == nil

@@ -6,13 +6,15 @@ defmodule PerimetrCloud.Launchd do
   to settle open documents and write the handover state when stopped. Nightly
   copies are made by `PerimetrCloud.Nightly` inside the running service.
   """
-  alias PerimetrCloud.{Files, Install, Refused}
+  alias PerimetrCloud.{Files, Install, Nightly, Refused}
 
   @prefix "ru.perimetr."
   @log "service.log"
   @max_log 10 * 1024 * 1024
   @stop_checks 2000
   @stop_wait 100
+  @copy_wait 500
+  @copy_limit 2 * 60 * 60 * 1000
 
   def label(cfg), do: @prefix <> cfg["name"]
   def service(cfg), do: label(cfg) <> ".plist"
@@ -93,6 +95,7 @@ defmodule PerimetrCloud.Launchd do
   end
 
   def stop!(cfg) do
+    after_copy!(cfg)
     target = target(cfg)
 
     case host().launchctl(["bootout", target]) do
@@ -104,6 +107,27 @@ defmodule PerimetrCloud.Launchd do
         fail!(["bootout", target], output)
     end
   end
+
+  # A copy, also the nightly one, runs inside the service and would break off with it.
+  # A mark without a running service is an old one: the next start removes it.
+  defp after_copy!(cfg) do
+    if copying?(cfg) do
+      IO.puts("A copy is being made; the server stops after it")
+      copy_gone!(cfg, System.monotonic_time(:millisecond) + @copy_limit)
+    end
+  end
+
+  defp copy_gone!(cfg, limit) do
+    if copying?(cfg) do
+      if System.monotonic_time(:millisecond) > limit,
+        do: raise(Refused, "a copy has been running for more than two hours; nothing was changed")
+
+      Process.sleep(@copy_wait)
+      copy_gone!(cfg, limit)
+    end
+  end
+
+  defp copying?(cfg), do: Nightly.copying?(cfg["home"]) and active(cfg) == "active"
 
   defp stop_orphan(home) do
     if function_exported?(host(), :stop_orphan, 1),

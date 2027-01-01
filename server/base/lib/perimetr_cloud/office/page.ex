@@ -18,17 +18,18 @@ defmodule PerimetrCloud.Office.Page do
 
   @doc """
   The page and its content security policy, in the language of the grant. `back` is where the
-  document was opened, `outside` whether that was the site for people of clients.
+  document was opened, `outside` whether that was the site for people of clients, and `name`
+  what the page calls itself, see `Gateway`.
   """
-  def render(config, back, outside \\ false) do
+  def render(config, name, back, outside \\ false) do
     lang = config.editorConfig.lang
-    Locale.with_locale({lang, lang}, fn -> page(config, back, outside) end)
+    Locale.with_locale({lang, lang}, fn -> page(config, name, back, outside) end)
   end
 
   @doc "The notices that have a text."
   def notices, do: @notices
 
-  defp page(config, back, outside) do
+  defp page(config, name, back, outside) do
     nonce = Base.encode16(:crypto.strong_rand_bytes(20), case: :lower)
 
     arrow = if Locale.direction() == "rtl", do: "→", else: "←"
@@ -36,6 +37,7 @@ defmodule PerimetrCloud.Office.Page do
 
     values = %{
       "nonce" => nonce,
+      "page" => name,
       "back" => back,
       "handover" => to_string(@handover),
       "config" => json(config),
@@ -45,6 +47,7 @@ defmodule PerimetrCloud.Office.Page do
       "title" => I18n.t("brand.title"),
       "home" => arrow <> " " <> home,
       "opening" => I18n.t("editor.opening"),
+      "reload" => I18n.t("editor.reload"),
       "closing" => I18n.t("editor.closing")
     }
 
@@ -63,7 +66,7 @@ defmodule PerimetrCloud.Office.Page do
 
   defp words(outside) do
     said =
-      for word <- ~w(editing error filling leave open picture saved),
+      for word <- ~w(again editing error failed filling leave open opening picture saved slow),
           do: {word, "editor." <> word}
 
     all = said ++ [{"saving", "file.saving"}, {"ended", "docs.client_full"}]

@@ -24,7 +24,11 @@ defmodule PerimetrCloud.Office.Room do
   @idle 1_200_000
   # Callbacks of a room are still recognized this long after its last traffic.
   @late @idle + 120_000
-  @launch 180_000
+  # Nobody joins a document before its first editor is connected. The page may take as long as
+  # its line needs, but this long after its last question it is gone. And once somebody else
+  # needs the document, it has had its time after so many ms, see `launching/3`.
+  @launch 60_000
+  @launching 180_000
   @viewer 60_000
   @rooms 64
   @kept 128
@@ -179,6 +183,9 @@ defmodule PerimetrCloud.Office.Room do
               quarantine: %{},
               # Confirmed and left rooms. Their last export must hold nothing new.
               settled: %{},
+              # Who keeps others out of the file while their editor is not connected: since
+              # when, and when that ended.
+              launches: %{},
               # Pages that wait for the answer to their goodbye, by command.
               goodbyes: %{},
               transfer: nil,
@@ -268,6 +275,22 @@ defmodule PerimetrCloud.Office.Room do
     end
   end
 
+  # The editor of this page never came to life. Its grant opens the document once more.
+  defp call({:again, sid}, _, s) do
+    with {:ok, key, s} <- auth(s, sid),
+         {:ok, cap, s} <- forget(s, s.rooms[key], sid) do
+      Logger.notice("Docs: an editor did not start, its document is opened again")
+
+      case start(s, cap) do
+        {:ok, sid, config, s} -> {:reply, {:ok, sid, config}, done(s)}
+        {:error, reason, s} -> {:reply, {:error, reason}, done(s)}
+      end
+    else
+      {:error, s} -> {:reply, :error, done(s)}
+      {:busy, s} -> {:reply, {:error, :unavailable}, done(s)}
+    end
+  end
+
   defp call({:auth, sid}, _, s) do
     case auth(s, sid) do
       {:ok, key, s} -> {:reply, {:ok, key}, done(s)}
@@ -303,7 +326,7 @@ defmodule PerimetrCloud.Office.Room do
 
   # The page only asks. That never renews a session or a grant.
   defp call({:notice, sid}, _, s) do
-    {status, s} = notice(s, sid)
+    {status, s} = s |> loading(sid) |> notice(sid)
     {:reply, if(ending?(s, sid, status), do: "limit", else: status), done(s)}
   end
 
@@ -325,7 +348,8 @@ defmodule PerimetrCloud.Office.Room do
     now = s.now.()
 
     with {%{until: until} = row, %{closed: false} = d} when until > now <- session(s, sid) do
-      if row.edit and finished?(s, d, sid) do
+      # The engine has never heard of a document whose editor was not connected.
+      if row.edit and d.launch == nil and finished?(s, d, sid) do
         # A change and a save take different ways, so the engine has the last word:
         # it must hold nothing newer. Otherwise it now exports that in the usual way.
         nonce = nonce()
@@ -338,7 +362,8 @@ defmodule PerimetrCloud.Office.Room do
 
         {:noreply, done(force_save(s, d.key, nonce))}
       else
-        {:reply, :ok, done(s)}
+        d = if row.edit and d.launch, do: %{d | farewell: {sid, :confirmed}}, else: d
+        {:reply, :ok, done(put(s, d.key, d))}
       end
     else
       _ -> {:reply, :error, done(s)}
@@ -368,23 +393,11 @@ defmodule PerimetrCloud.Office.Room do
     end
   end
 
-  # The process of an open WebSocket. It may end without a goodbye.
+  # The process that has the line of a page. It may end without a goodbye.
   defp call({:socket, key, pid}, _, s) do
     ref = Process.monitor(pid)
     s = %{s | monitors: Map.put(s.monitors, ref, {:socket, key})}
     {:reply, :ok, done(socket(s, key, 1))}
-  end
-
-  # A client may use the HTTP transport rather than a WebSocket.
-  defp call({:polled, key}, _, s) do
-    case s.rooms[key] do
-      %{closed: false} = d ->
-        gone = if d.writer == nil and d.sockets == 0, do: s.now.(), else: d.disconnect
-        {:reply, :ok, done(put(s, key, %{d | launch: nil, disconnect: gone}))}
-
-      _ ->
-        {:reply, :error, s}
-    end
   end
 
   ## The engine side
@@ -692,6 +705,7 @@ defmodule PerimetrCloud.Office.Room do
         {:ok, _} ->
           d = s.rooms[at]
           d = if at == key, do: %{d | configured: true, launch: now + @launch}, else: d
+          s = if at == key and edit, do: launching(s, opener(d), now), else: s
           config = engine.config.(config(d, info, ident, edit), at, tag.tag)
           # Only for our page, so not a part of what is signed for the engine.
           config = if note = note(info), do: Map.put(config, :note, note), else: config
@@ -726,7 +740,7 @@ defmodule PerimetrCloud.Office.Room do
   defp entering(s, cap) do
     with {:ok, %{size: size} = info} when size in 1..@source <- base(s, :info, cap),
          true <- info.id == s.file and is_map_key(@kinds, ext(info.name)),
-         do: {:ok, info, s},
+         do: {:ok, Map.put(info, :cap, cap), s},
          else: (_ -> {:error, :unavailable, s})
   end
 
@@ -899,7 +913,11 @@ defmodule PerimetrCloud.Office.Room do
         join(s, info, now, rest)
 
       vacated?(s, d) and map_size(s.settled) < @kept ->
-        join(settle(s, d), info, now, rest)
+        # It may be the same page, loaded once more.
+        join(settle(s, d, [info.cap]), info, now, rest)
+
+      overdue?(s, d, now) ->
+        join(close(s, key, [info.cap]), info, now, rest)
 
       true ->
         with {:ok, s} <- check_room(s, key) do
@@ -1029,17 +1047,22 @@ defmodule PerimetrCloud.Office.Room do
       customization: %{forcesave: true, autosave: true, plugins: false}
     }
 
+    # A filled form of ONLYOFFICE opens like any other PDF. Without this the editor first loads
+    # a page that asks the engine, which is refused here, and only then itself.
+    form = if d.ext == "pdf", do: %{isForm: false}, else: %{}
+
     %{
       documentType: @kinds[d.ext],
       type: "desktop",
       width: "100%",
       height: "100%",
-      document: %{
-        key: d.key,
-        title: info.name,
-        fileType: d.type || d.ext,
-        permissions: %{edit: edit, review: edit, comment: edit, download: false, print: false}
-      },
+      document:
+        Map.merge(form, %{
+          key: d.key,
+          title: info.name,
+          fileType: d.type || d.ext,
+          permissions: %{edit: edit, review: edit, comment: edit, download: false, print: false}
+        }),
       editorConfig:
         if(edit, do: Map.put(editor, :coEditing, %{mode: "fast", change: false}), else: editor)
     }
@@ -1343,9 +1366,9 @@ defmodule PerimetrCloud.Office.Room do
 
   defp detach(s, key), do: put(s, key, %{s.rooms[key] | detached: true})
 
-  defp close(s, key) do
+  defp close(s, key, kept \\ []) do
     d = s.rooms[key]
-    s |> put(key, %{d | closed: true}) |> release(for {_, cap} <- d.users, do: cap)
+    s |> put(key, %{d | closed: true}) |> release(for({_, cap} <- d.users, do: cap) -- kept)
   end
 
   # The engine has ended the document. A page that is still there, for example without a
@@ -1597,7 +1620,7 @@ defmodule PerimetrCloud.Office.Room do
   # published: it must hold nothing new, or it is kept privately.
   defp vacated?(s, d) do
     case d.farewell do
-      {sid, :confirmed} -> finished?(s, d, sid)
+      {sid, :confirmed} -> d.launch != nil or finished?(s, d, sid)
       _ -> false
     end
   end
@@ -1701,11 +1724,38 @@ defmodule PerimetrCloud.Office.Room do
     put(s, d.key, %{s.rooms[d.key] | reopen: code, exposed: nil, until: until})
   end
 
-  defp settle(s, d) do
+  defp settle(s, d, kept \\ []) do
     room = %{d | until: s.now.() + @late}
     sessions = Map.reject(s.sessions, fn {_, row} -> row.key == d.key end)
     Logger.info("Docs: closed room let go")
-    close(%{s | settled: Map.put(s.settled, d.key, room), sessions: sessions}, d.key)
+    close(%{s | settled: Map.put(s.settled, d.key, room), sessions: sessions}, d.key, kept)
+  end
+
+  # Takes a page that has changed nothing out of its document, and keeps its grant. Beside
+  # somebody else only its name goes. The engine tells later that it has left, which is then
+  # nobody's work. A document of its own is let go as after a goodbye.
+  defp forget(s, d, sid) do
+    %{cap: cap} = s.sessions[sid]
+    {own, others} = Enum.split_with(d.users, fn {_, c} -> c == cap end)
+
+    cond do
+      Enum.any?(own, fn {ident, _} -> is_map_key(d.typed, ident) end) or d.leaving != nil ->
+        {:busy, s}
+
+      others != [] ->
+        writer = if d.writer == cap, do: others |> hd() |> elem(1), else: d.writer
+        s = put(s, d.key, %{d | users: others, writer: writer})
+        {:ok, cap, %{s | sessions: Map.delete(s.sessions, sid)}}
+
+      d.writer == nil ->
+        {:ok, cap, close(s, d.key, [cap])}
+
+      map_size(s.settled) < @kept and (d.launch != nil or all_saved?(s, d)) ->
+        {:ok, cap, settle(s, d, [cap])}
+
+      true ->
+        {:busy, s}
+    end
   end
 
   defp late_end(s, key, what) do
@@ -1764,7 +1814,8 @@ defmodule PerimetrCloud.Office.Room do
       | sessions: alive.(s.sessions),
         tags: alive.(s.tags),
         quarantine: alive.(s.quarantine),
-        settled: alive.(s.settled)
+        settled: alive.(s.settled),
+        launches: launches(s, now)
     }
   end
 
@@ -1827,11 +1878,63 @@ defmodule PerimetrCloud.Office.Room do
     end
   end
 
+  # Its page had said goodbye too early.
+  defp connected(%{launch: nil} = d), do: d
+  defp connected(d), do: %{d | launch: nil, farewell: nil}
+
+  # Whoever opens a document keeps the others out of it until their editor is connected. One
+  # that is slow may take any time, but not from somebody else who needs the document. The time
+  # goes on when they open it again and again. Only a pause of the same length ends it.
+  defp launching(s, who, now) do
+    since =
+      case s.launches[who] do
+        nil -> now
+        {since, nil} -> since
+        {since, ended} -> since + now - ended
+      end
+
+    put_in(s.launches[who], {since, nil})
+  end
+
+  defp overdue?(s, %{launch: at} = d, now) when at != nil do
+    {since, _} = s.launches[opener(d)]
+    now - since >= @launching and d.uncertain == nil and not busy?(s, d.key)
+  end
+
+  defp overdue?(_, _, _), do: false
+
+  # Everybody from one client counts as one.
+  defp opener(%{users: [{ident, _} | _]} = d),
+    do: with(nil <- d.clients[ident], do: {:person, account(ident)})
+
+  defp launches(s, now) do
+    open =
+      for {_, %{closed: false, launch: at, writer: cap} = d} when at != nil and cap != nil <-
+            s.rooms,
+          do: opener(d)
+
+    for {who, {since, ended}} <- s.launches,
+        who in open or ended == nil or now - ended < @launching,
+        into: %{},
+        do: {who, {since, if(who not in open, do: ended || now)}}
+  end
+
+  # Whoever asks is still there.
+  defp loading(s, sid) do
+    case session(s, sid) do
+      {row, %{launch: at} = d} when at != nil ->
+        put(s, row.key, %{d | launch: s.now.() + @launch})
+
+      _ ->
+        s
+    end
+  end
+
   # A viewer may reconnect. The engine does not always say that one has left.
   defp socket(s, key, delta) do
     case s.rooms[key] do
       %{closed: false} = d ->
-        d = if delta > 0, do: %{d | launch: nil}, else: d
+        d = if delta > 0, do: connected(d), else: d
 
         if d.writer do
           put(s, key, d)

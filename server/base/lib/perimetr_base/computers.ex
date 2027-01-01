@@ -4,6 +4,7 @@ defmodule PerimetrBase.Computers do
   # A row proves only who signed in. Every request asks again whether that person
   # is active, has an office and may see the folder, see Drive.current_principal.
   alias PerimetrBase.{Accounts, DB, Drive, Input, Password}
+  alias PerimetrCloud.Office.Rooms
 
   # Unlike a browser session a computer stays signed in while it is used.
   @idle 30 * 86_400
@@ -119,7 +120,7 @@ defmodule PerimetrBase.Computers do
       nil -> DB.reject(db, :forbidden)
     end
 
-    :ok
+    Rooms.recheck()
   end
 
   # The owner sees every computer, an employee only their own.
@@ -140,10 +141,14 @@ defmodule PerimetrBase.Computers do
     sql = "DELETE FROM #{table(db)} WHERE id=$1 AND ($2 OR user_id=$3)"
     if DB.run(db, sql, [id, role == "owner", user]) == 0, do: DB.reject(db, :missing)
     DB.audit(db, user, "computer.revoke", id)
+    Rooms.recheck()
     {:saved, "/computers", id}
   end
 
-  def revoke_all(db, user), do: DB.run(db, "DELETE FROM #{table(db)} WHERE user_id=$1", [user])
+  def revoke_all(db, user) do
+    DB.run(db, "DELETE FROM #{table(db)} WHERE user_id=$1", [user])
+    Rooms.recheck()
+  end
 
   defp table(db), do: DB.computers_schema!(db) <> ".computers"
   defp now, do: System.system_time(:second)

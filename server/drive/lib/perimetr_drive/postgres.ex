@@ -507,8 +507,9 @@ defmodule PerimetrDrive.Postgres do
     %{num_rows: 1} =
       q.(
         """
-          INSERT INTO perimetr_drive.versions(workspace_id,file_id,version,upload_id,object_size)
-          VALUES ($1,$2,$3,$4,$5)
+          INSERT INTO perimetr_drive.versions
+            (workspace_id,file_id,version,upload_id,object_size,created)
+          VALUES ($1,$2,$3,$4,$5,clock_timestamp())
         """,
         [p.workspace_id, id, v, upload, size]
       )
@@ -520,8 +521,8 @@ defmodule PerimetrDrive.Postgres do
     %{num_rows: 1} =
       query.(
         """
-        INSERT INTO perimetr_drive.versions (workspace_id,file_id,version,payload)
-        VALUES ($1,$2,$3,$4)
+        INSERT INTO perimetr_drive.versions (workspace_id,file_id,version,payload,created)
+        VALUES ($1,$2,$3,$4,clock_timestamp())
         """,
         [p.workspace_id, id, version, bytes]
       )

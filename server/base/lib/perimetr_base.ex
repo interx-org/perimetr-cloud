@@ -34,6 +34,7 @@ defmodule PerimetrBase do
     children = [
       {PerimetrBase.Repo, qa_schema: opts[:qa_schema], qa_runtime: runtime},
       PerimetrBase.DriveSlots,
+      PerimetrBase.DriveReaders,
       {PerimetrBase.DriveSpace, dir},
       {PerimetrBase.Gate, {storage, runtime}},
       PerimetrBase.DrivePages,

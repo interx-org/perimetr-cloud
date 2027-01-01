@@ -10,10 +10,13 @@ defmodule PerimetrCloud.Office.Gateway do
   import Plug.Conn
   alias PerimetrBase.{I18n, Locale}
   alias PerimetrCloud.External.Places
-  alias PerimetrCloud.Office.{Assets, Engine, Http, Page, Relay, Rooms}
+  alias PerimetrCloud.Files
+  alias PerimetrCloud.Office.{Assets, Engine, Http, Keeper, Line, Page, Relay, Rooms}
   require Logger
 
-  @cookie "__Host-PerimetrDocs"
+  # Every page has a cookie of its own, with its name behind this. With one for all the next
+  # document would take the connection of the one before away.
+  @cookie "__Host-PerimetrDocs-"
   # A request inside. Outside it is `Places.message/0`.
   @largest 2 * 1_048_576
   # A longer request from outside needs a place, and waits so many ms for one.
@@ -65,20 +68,20 @@ defmodule PerimetrCloud.Office.Gateway do
 
   defp admitted?(conn) do
     size = with [size] <- get_req_header(conn, "content-length"), do: String.to_integer(size)
-    sid = sid(conn)
-    person = sid && Rooms.outsider(sid)
+    person = outsider(conn)
 
     cond do
       conn.method == "POST" and conn.request_path == "/start" -> size != [] and size <= @form
       # A page whose session has ended may ask, and learns just that.
       person == nil -> size == [] and asks?(conn)
       size in [[], 0] -> true
-      size > Places.message() or not match?({:ok, _}, Rooms.auth(sid)) -> false
+      size > Places.message() or not entitled?(conn) -> false
       size > @short -> Places.take(:body, person, @patience) == :ok
       true -> true
     end
   end
 
+  defp entitled?(conn), do: Enum.any?(sids(conn), &match?({:ok, _}, Rooms.auth(&1)))
   defp asks?(conn), do: conn.method == "GET" and conn.request_path == "/session-state"
 
   defp answer(conn, opts, admitted) do
@@ -159,11 +162,13 @@ defmodule PerimetrCloud.Office.Gateway do
          true <- conn.query_string == "",
          [_, cap] <- Regex.run(~r/\Acap=([a-zA-Z0-9_-]{20,128})\z/, body),
          {:ok, sid, config} <- Rooms.start(cap, opts[:outside] == true) do
-      {page, policy} = Page.render(config, opts.back, opts[:outside] == true)
+      name = Files.random(8)
+      {page, policy} = Page.render(config, name, opts.back, opts[:outside] == true)
 
       conn
       |> put_resp_header("content-security-policy", policy)
-      |> cookie(sid)
+      |> tidy()
+      |> cookie(name, sid)
       |> put_resp_content_type("text/html")
       |> send_resp(200, page)
     else
@@ -191,6 +196,7 @@ defmodule PerimetrCloud.Office.Gateway do
 
   defp route("POST", "/session-close", conn, "", opts) do
     session(conn, same_site?(conn) and posted?(conn, opts), fn sid ->
+      Line.goodbye(sid)
       Rooms.farewell(sid)
       "ok"
     end)
@@ -199,12 +205,32 @@ defmodule PerimetrCloud.Office.Gateway do
   # The answer takes as long as the conversion. The page goes on with the new file.
   defp route("POST", "/session-convert", conn, body, opts) when body in ["", "macros"] do
     with true <- same_site?(conn) and posted?(conn, opts),
+         name when is_binary(name) <- page(conn),
          sid when is_binary(sid) <- sid(conn),
          answer when answer != :error <- Rooms.convert(sid, body == "macros") do
       {conn, answer} =
         case answer do
-          {:ok, sid, config} -> {cookie(conn, sid), %{config: config}}
+          {:ok, sid, config} -> {cookie(conn, name, sid), %{config: config}}
           {:error, answer} -> {conn, answer}
+        end
+
+      conn |> put_resp_content_type("application/json") |> send_resp(200, Jason.encode!(answer))
+    else
+      _ -> refuse(conn)
+    end
+  end
+
+  # The editor of this page is dead, as the page has found. It gets the document opened anew.
+  defp route("POST", "/session-again", conn, "", opts) do
+    with true <- same_site?(conn) and posted?(conn, opts),
+         name when is_binary(name) <- page(conn),
+         sid when is_binary(sid) <- sid(conn),
+         answer when answer != :error <- Rooms.again(sid) do
+      {conn, answer} =
+        case answer do
+          {:ok, sid, config} -> {cookie(conn, name, sid), %{config: config}}
+          {:error, {:occupied, text}} -> {conn, %{note: text}}
+          {:error, _} -> {conn, %{}}
         end
 
       conn |> put_resp_content_type("application/json") |> send_resp(200, Jason.encode!(answer))
@@ -242,13 +268,21 @@ defmodule PerimetrCloud.Office.Gateway do
     end
   end
 
-  defp cookie(conn, sid) do
-    text = "#{@cookie}=#{sid}; Secure; HttpOnly; SameSite=Strict; Path=/"
-    put_resp_header(conn, "set-cookie", text)
+  defp cookie(conn, name, value, more \\ "") do
+    text = "#{@cookie}#{name}=#{value}; Secure; HttpOnly; SameSite=Strict; Path=/#{more}"
+    prepend_resp_headers(conn, [{"set-cookie", text}])
   end
 
+  # The cookies of pages whose session is over, or they would become more and more.
+  defp tidy(conn) do
+    for {name, sid} <- sessions(conn), not Rooms.known?(sid), reduce: conn do
+      conn -> cookie(conn, name, "", "; Max-Age=0")
+    end
+  end
+
+  # A page whose session and cookie are gone learns that it is over.
   defp session(conn, true, answer) do
-    case sid(conn) do
+    case sid(conn) || page(conn) do
       nil -> refuse(conn)
       sid -> conn |> put_resp_content_type("text/plain") |> send_resp(200, answer.(sid))
     end
@@ -259,9 +293,7 @@ defmodule PerimetrCloud.Office.Gateway do
   ## With a session
 
   defp with_session(conn, engine, body, opts) do
-    with sid when is_binary(sid) <- sid(conn),
-         {:ok, key} <- Rooms.auth(sid),
-         true <- allowed?(path(conn), key) and own?(conn, opts) do
+    with true <- own?(conn, opts), {sid, key} <- granted(conn) do
       own = String.contains?(conn.request_path, "/doc/#{key}/")
 
       cond do
@@ -276,12 +308,7 @@ defmodule PerimetrCloud.Office.Gateway do
           static(conn, engine, opts, fn -> forward(conn, engine, sid, body, opts) end)
 
         own ->
-          # A browser without WebSocket sends its edits this way.
-          Rooms.polled(key)
-
-          if conn.method == "POST" and Relay.changes?(body) and not Rooms.changed(sid),
-            do: refuse(conn),
-            else: forward(conn, engine, sid, body, opts)
+          polling(conn, args(conn, engine, sid, key, opts), body, opts)
 
         true ->
           forward(conn, engine, sid, body, opts)
@@ -292,7 +319,7 @@ defmodule PerimetrCloud.Office.Gateway do
   end
 
   defp static(conn, engine, opts, otherwise) do
-    person = opts[:outside] && Rooms.outsider(sid(conn))
+    person = opts[:outside] && outsider(conn)
 
     if person do
       static(conn, engine, person, System.monotonic_time(:millisecond) + @queue, otherwise)
@@ -373,16 +400,63 @@ defmodule PerimetrCloud.Office.Gateway do
   end
 
   defp socket(conn, engine, sid, key, opts) do
-    headers = [{"origin", opts.origin} | behind(opts)]
-    path = Assets.bare(engine, path(conn))
     person = opts[:outside] && Rooms.outsider(sid)
 
     if person == nil or Places.connect(person, sid) == :ok do
-      state = %{engine: engine, sid: sid, key: key, path: path, headers: headers}
-      Relay.upgrade(conn, Map.put(state, :outside, person != nil))
+      args = args(conn, engine, sid, key, opts)
+      Relay.upgrade(conn, Map.put(args, :upgrade, connection(conn)))
     else
       Logger.warning("Docs: too many connections from outside")
       refuse(conn)
+    end
+  end
+
+  # What a `Line` needs. It always has a WebSocket to the engine.
+  defp args(conn, engine, sid, key, opts) do
+    path = Assets.bare(engine, path(conn))
+
+    %{
+      engine: engine,
+      sid: sid,
+      key: key,
+      path: String.replace(path, "transport=polling", "transport=websocket"),
+      headers: [{"origin", opts.origin} | behind(opts)],
+      outside: opts[:outside] == true
+    }
+  end
+
+  # A browser without WebSocket asks for its messages with one request after the other, and
+  # sends its own with others.
+  defp polling(conn, args, body, opts) do
+    answer =
+      case conn.query_string =~ ~r/(?:\A|&)transport=polling(?:&|\z)/ and
+             {conn.method, connection(conn)} do
+        {"GET", nil} when body == "" ->
+          Keeper.open(args)
+
+        {"GET", id} when body == "" ->
+          Keeper.poll(args.sid, id)
+
+        {"POST", id} when id != nil ->
+          with :ok <- Keeper.post(args.sid, id, body), do: {:ok, "ok"}
+
+        _ ->
+          :error
+      end
+
+    send = if opts[:outside], do: &Places.deliver/3, else: &send_resp/3
+
+    case answer do
+      {:ok, text} -> conn |> put_resp_content_type("text/plain") |> send.(200, text)
+      _ -> refuse(conn)
+    end
+  end
+
+  # Which one it means, after the first request.
+  defp connection(conn) do
+    case Regex.run(~r/(?:\A|&)sid=([A-Za-z0-9_-]{1,64})(?:&|\z)/, conn.query_string) do
+      [_, id] -> id
+      _ -> nil
     end
   end
 
@@ -507,9 +581,49 @@ defmodule PerimetrCloud.Office.Gateway do
   defp upgrade?(conn),
     do: conn |> get_req_header("upgrade") |> Enum.any?(&(String.downcase(&1) == "websocket"))
 
-  defp sid(conn) do
-    sid = fetch_cookies(conn).req_cookies[@cookie]
-    if is_binary(sid) and sid =~ ~r/\A[A-Za-z0-9_-]{16,128}\z/, do: sid
+  # The session of the page that asks. Its editor does not say which page it is in when it
+  # loads its files: then it can be any of this browser.
+  defp sids(conn) do
+    name = page(conn)
+    outside = is_map_key(conn.private, :perimetr_outside)
+
+    # An employee has no session outside, whatever a browser sends there.
+    for {other, sid} <- sessions(conn),
+        name in [nil, other],
+        not (outside and Rooms.employee?(sid)),
+        do: sid
+  end
+
+  defp sid(conn), do: with([sid] <- sids(conn), do: sid, else: (_ -> nil))
+
+  # The first of them that may have this, with its document. Every question is work for the
+  # document, and an editor has hundreds of files: ask once, and not for what needs no right.
+  defp granted(conn) do
+    Enum.find_value(sids(conn), fn sid ->
+      with {:ok, key} <- Rooms.auth(sid),
+           true <- allowed?(path(conn), key),
+           do: {sid, key},
+           else: (_ -> nil)
+    end)
+  end
+
+  defp outsider(conn), do: Enum.find_value(sids(conn), &Rooms.outsider/1)
+
+  defp sessions(conn) do
+    for {@cookie <> name, sid} <- fetch_cookies(conn).req_cookies,
+        name =~ ~r/\A[0-9a-f]{1,32}\z/ and sid =~ ~r/\A[A-Za-z0-9_-]{16,128}\z/,
+        do: {name, sid}
+  end
+
+  # The name of a page is no secret: it only says which of the cookies is meant.
+  defp page(conn) do
+    named =
+      case get_req_header(conn, "x-page") do
+        [] -> Regex.run(~r/(?:\A|&)page=([^&]*)/, conn.query_string, capture: :all_but_first)
+        given -> given
+      end
+
+    with [name] <- named, true <- name =~ ~r/\A[0-9a-f]{1,32}\z/, do: name, else: (_ -> nil)
   end
 
   defp path(%{query_string: ""} = conn), do: conn.request_path

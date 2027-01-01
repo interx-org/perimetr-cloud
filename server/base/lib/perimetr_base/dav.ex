@@ -181,7 +181,12 @@ defmodule PerimetrBase.DAV do
          header(c, "content-encoding") != nil,
        do: throw({:http, 400})
 
-    if header(c, "if-unmodified-since") || header(c, "if-modified-since"), do: throw({:http, 412})
+    # A Mac asks with a time when it opens a file again that it has read. Without one the answer
+    # is the whole file, which is never wrong. Nothing is changed on the word of a time.
+    if header(c, "if-unmodified-since") ||
+         (header(c, "if-modified-since") && c.method not in ["GET", "HEAD"]),
+       do: throw({:http, 412})
+
     match = tag(header(c, "if-match"))
     none = tag(header(c, "if-none-match"))
     if match && none, do: throw({:http, 400})
@@ -414,10 +419,14 @@ defmodule PerimetrBase.DAV do
     xml(c, 507, ~s(<D:error xmlns:D="DAV:">#{condition}</D:error>))
   end
 
-  # The move would open something to a client who does not see it now. Windows and macOS only
-  # say that it is forbidden. Programs that show the answer have the reason here.
+  # The move would open something to a client who does not see it now, or let them change what
+  # they only read. Windows and macOS only say that it is forbidden. Programs that show the
+  # answer have the reason here.
   defp failure(c, :new_viewers) do
-    reason = "Эта папка открыта клиенту. Перенос сюда показал бы ему то, чего он сейчас не видит."
+    reason =
+      "Эта папка открыта клиенту. Перенос сюда показал бы ему то, чего он сейчас не видит, " <>
+        "или дал бы править то, что он сейчас только читает."
+
     condition = ~s(<P:new-viewers xmlns:P="urn:perimetr:drive">#{reason}</P:new-viewers>)
     xml(c, 403, ~s(<D:error xmlns:D="DAV:">#{condition}</D:error>))
   end

@@ -14,6 +14,7 @@ defmodule PerimetrBase.ClientWorkTest do
     DriveEditor,
     DriveStream,
     Firm,
+    Pages,
     Password,
     Repo
   }
@@ -134,6 +135,33 @@ defmodule PerimetrBase.ClientWorkTest do
     assert copy.status == 405
     refute get_resp_header(copy, "allow") |> hd() =~ "COPY"
     assert {:ok, [%{name: "счёт.txt"}]} = D.list(c.d, c.guest, c.t["Счета"])
+  end
+
+  test "a network drive gives a client no right to edit by a move", c do
+    dav = dav(c)
+    contract = c.t["Договор.txt"]
+    refused = {:error, :forbidden}
+    assert refused == D.upload_version(c.d, c.guest, contract, 1, "чужое")
+
+    # Olga reads the contract, and may edit what is in that folder.
+    answer = dav.("MOVE", "Ромашка/Договор.txt", "Ромашка/Счета/Договор.txt", [])
+    assert answer.status == 403
+    assert answer.resp_body =~ "new-viewers"
+
+    # Nor in the place of a file there.
+    {:ok, bill} = D.stat(c.d, c.s, c.t["счёт.txt"])
+    there = @home <> "/dav/" <> URI.encode("Ромашка/Счета/счёт.txt", &URI.char_unreserved?/1)
+    there = String.replace(there, "%2F", "/")
+    over = [{"overwrite", "T"}, {"if", "<#{there}> ([#{D.etag(bill)}])"}]
+    answer = dav.("MOVE", "Ромашка/Договор.txt", "Ромашка/Счета/счёт.txt", over)
+    assert answer.status == 403
+    assert answer.resp_body =~ "new-viewers"
+    assert refused == D.upload_version(c.d, c.guest, contract, 1, "чужое")
+    assert dav.("GET", "Ромашка/Счета/счёт.txt", nil, []).resp_body == "сто"
+    refute Enum.any?(events(), &match?({"move", _, _}, &1))
+
+    # Out of the folder she may do less.
+    assert dav.("MOVE", "Ромашка/Счета/счёт.txt", "Ромашка/счёт.txt", []).status == 201
   end
 
   test "a download that has begun is finished from the version it began with", c do
@@ -451,6 +479,62 @@ defmodule PerimetrBase.ClientWorkTest do
       consent = %{"to" => c.ivan.account, "agree" => "1"}
       {:ok, _} = Firm.admin(["folders", c.t["Клиенты"], "transfer"], consent)
     end)
+  end
+
+  test "an employee who signs out, or loses a right, is out of open documents at once", c do
+    registry = PerimetrCloud.Office.Registry
+    start_supervised!({Registry, keys: :unique, name: registry})
+    {:ok, _} = Registry.register(registry, {:relay, self()}, nil)
+
+    told = fn what, work ->
+      receive(do: (:check -> :ok), after: (0 -> :ok))
+      answer = work.()
+      assert {what, receive(do: (:check -> true), after: (500 -> false))} == {what, true}
+      answer
+    end
+
+    app = fn path, body, headers ->
+      conn(:post, @home <> path, Jason.encode!(body))
+      |> put_req_header("origin", @home)
+      |> put_req_header("content-type", "application/json")
+      |> then(&Enum.reduce(headers, &1, fn {k, v}, c -> put_req_header(c, k, v) end))
+      |> Router.call([])
+    end
+
+    computer = fn ->
+      body = %{"login" => "ivan", "password" => Firm.password(), "device" => "Mac"}
+      Jason.decode!(app.("/app/login", body, []).resp_body)["token"]
+    end
+
+    maria = Pages.enter("maria")
+    right = %{"root" => c.t["Клиенты"], "target" => c.ivan.account}
+
+    told.("a share is given", fn ->
+      Pages.saved(maria, "/drive/grant", Map.put(right, "role", "write"))
+    end)
+
+    told.("a share is taken back", fn -> Pages.saved(maria, "/drive/revoke", right) end)
+
+    ivan = Pages.enter("ivan")
+    told.("out of the site", fn -> assert Pages.post(ivan, "/logout", %{}).status == 303 end)
+
+    token = computer.()
+    auth = [{"authorization", "Bearer " <> token}]
+    told.("out of the program", fn -> assert app.("/app/logout", %{}, auth).status == 200 end)
+
+    computer.()
+    ivan = Pages.enter("ivan")
+    [_, id] = Regex.run(~r{action="/computers/(\d+)"}, Pages.get("/computers", ivan).resp_body)
+    told.("a computer is removed", fn -> Pages.saved(ivan, "/computers/" <> id, %{}) end)
+
+    told.("a new password", fn ->
+      new = "another password 2"
+      old = Firm.password()
+      params = %{"current_password" => old, "password" => new, "confirmation" => new}
+      assert Pages.post(ivan, "/password", params).status == 303
+    end)
+
+    assert Pages.get("/drive", ivan).status != 200
   end
 
   # The page of the editor ends at this answer, see Room.

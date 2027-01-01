@@ -112,7 +112,7 @@ defmodule PerimetrCloud.CarryTest do
   defp documents(state) do
     sql(state, fn q ->
       {q.(
-         "SELECT file_id,version,md5(payload),upload_id,object_size,size FROM perimetr_drive.versions ORDER BY 1,2",
+         "SELECT file_id,version,md5(payload),upload_id,object_size,size,created FROM perimetr_drive.versions ORDER BY 1,2",
          []
        ),
        q.(
@@ -187,6 +187,86 @@ defmodule PerimetrCloud.CarryTest do
     assert {:ok, %{"number" => 4}} = export(c, two)
     assert length(packs(c) -- before) == 1
     assert_raise Refused, ~r/newer data/, fn -> export(c, c.state) end
+  end
+
+  test "old versions that are removed after an export do not come back with it", c do
+    sql(c.state, fn q ->
+      for n <- 2..4, do: version(q, n, "text #{n}")
+      q.("UPDATE perimetr_drive.versions SET created=clock_timestamp() WHERE version=3", [])
+
+      for id <- ~w(second third),
+          do: upload(q, id, [String.duplicate("z", @mb), "nine more"], true)
+
+      for {id, n} <- [{"second", 2}, {"third", 3}, {"third", 4}],
+          do:
+            q.(
+              "INSERT INTO perimetr_drive.versions(workspace_id,file_id,version,upload_id,object_size) VALUES ('w',$1,$2,$3,$4)",
+              [@large, n, id, @mb + 9]
+            )
+    end)
+
+    {:ok, _} = export(c, c.state)
+    [first] = packs(c)
+
+    # As `PerimetrCloud.Thinning` does it.
+    sql(c.state, fn q ->
+      q.("CREATE SCHEMA perimetr_thinning", [])
+      q.("CREATE TABLE perimetr_thinning.night (cluster bigint, at timestamptz, last text)", [])
+      q.("DELETE FROM perimetr_drive.versions WHERE version IN (2,3)", [])
+      q.("DELETE FROM perimetr_drive.uploads WHERE id='second'", [])
+    end)
+
+    {:ok, _} = export(c, c.state)
+    assert [second] = packs(c) -- [first]
+    assert File.stat!(Path.join(c.place, second)).size < 1000
+    {:ok, _} = export(c, c.state, finished: true)
+    assert Enum.sort(packs(c)) == Enum.sort([first, second])
+
+    two = import!(c, "two")
+    assert documents(two) == documents(c.state)
+    assert {[_, _, _, _], _, _} = documents(two)
+
+    # And the other way round.
+    sql(two, fn q ->
+      version(q, 5, "text 5")
+      q.("DELETE FROM perimetr_drive.versions WHERE version=4 AND file_id=$1", [@small])
+    end)
+
+    {:ok, _} = export(c, two, finished: true)
+    assert documents(import!(c, "three")) == documents(two)
+  end
+
+  test "an export and a start wait for no clean-up of a table, so nobody waits for them", c do
+    # A database that was made before versions had a time still gets it.
+    sql(c.state, & &1.("ALTER TABLE perimetr_drive.versions DROP COLUMN created", []))
+    {:ok, _} = export(c, c.state)
+    assert {[[_, _, _, _, _, _, nil], _], _, _} = documents(c.state)
+    ident = Files.read!(Path.join(c.state, "cluster"))
+    {:ok, port} = Postgres.start(c.state, ident)
+
+    try do
+      # The lock of VACUUM. Whoever asks for a stronger one waits for its end, and behind them
+      # everybody who opens or saves a file.
+      {:ok, conn} = Postgres.connect(c.state, port, ident, @database)
+      Postgrex.query!(conn, "BEGIN", [])
+
+      for table <- ~w(drive.nodes drive.versions drive.uploads drive.chunks carry.mark carry.sent),
+          do:
+            Postgrex.query!(
+              conn,
+              "LOCK TABLE perimetr_#{table} IN SHARE UPDATE EXCLUSIVE MODE",
+              []
+            )
+
+      work =
+        Task.async(fn -> {export(c, c.state), Postgres.permit!(c.state, port, ident)} end)
+
+      result = Task.yield(work, 60_000)
+      GenServer.stop(conn)
+      assert {:ok, {{:ok, %{"number" => 2}}, :ok}} = result
+    after
+      Postgres.stop(c.state, port, ident)
+    end
   end
 
   test "the words for the search stay behind: the new computer reads the documents itself", c do
@@ -288,5 +368,23 @@ defmodule PerimetrCloud.CarryTest do
     File.mkdir!(place)
     {:ok, %{"number" => 1}} = export(%{c | place: place}, c.state, finished: true)
     assert documents(import!(%{c | place: place}, "two")) == documents(c.state)
+  end
+
+  test "an earlier release refuses our data in plain words, and we take what it wrote", c do
+    {:ok, %{"format" => 2}} = export(c, c.state, finished: true)
+    [name] = Enum.filter(File.ls!(c.place), &String.starts_with?(&1, "carry-"))
+    parts = Carry.Sealed.read!(c.place, name, c.key, [], &[&2, &1]) |> elem(0)
+    manifest = parts |> IO.iodata_to_binary() |> Jason.decode!()
+
+    as = fn format ->
+      File.rm!(Path.join(c.place, name))
+      Carry.Sealed.write!(c.place, name, c.key, [Jason.encode!(%{manifest | "format" => format})])
+    end
+
+    as.(3)
+    assert_raise Refused, ~r/needs another version of the server/, fn -> import!(c, "two") end
+    as.(1)
+    assert documents(import!(c, "two")) == documents(c.state)
+    assert {:ok, %{"format" => 2, "number" => 2}} = export(c, Path.join(c.top, "two"))
   end
 end

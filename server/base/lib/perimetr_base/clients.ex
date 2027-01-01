@@ -236,6 +236,7 @@ defmodule PerimetrBase.Clients do
           sql = "DELETE FROM #{DB.clients_schema!(db)}.sessions WHERE digest=$1"
           DB.run(db, sql, [Password.digest(sid)])
           ClientJournal.add(db, "logout", %{actor: user["id"], client: user["client_id"]})
+          Rooms.recheck()
         end
       end)
 

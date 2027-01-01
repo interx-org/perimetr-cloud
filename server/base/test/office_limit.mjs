@@ -16,7 +16,7 @@ function mount(t, answers) {
   t.after(() => { open = false; });
   const said = [], elements = new Map();
   const make = () => ({ textContent: 'Сохраняем документ…', hidden: true, style: {}, dataset: {}, addEventListener() {}, focus() {} });
-  for (const name of ['#state', '#convert', '#closing', '#back']) elements.set(name, make());
+  for (const name of ['#state', '#convert', '#closing', '#back', '#again']) elements.set(name, make());
   const cover = elements.get('#closing'), state = elements.get('#state');
   const tips = { closeTip: name => said.push('closed: ' + name) };
   elements.set('iframe', { contentWindow: { addEventListener() {}, Common: { UI: { TooltipManager: tips } }, editor: { isDocumentModified: () => false, asc_Save() {} } } });

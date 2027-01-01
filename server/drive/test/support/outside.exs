@@ -651,6 +651,105 @@ defmodule DriveQA.Outside do
 
       ## Moves that nobody was asked about
 
+      test "a move from a network drive gives nobody more than they had", c do
+        d = c.drive
+        t = romashka(c)
+        go = fn from, to, c -> D.path(d, @owner, t.top, from, {:move, to}, c) end
+        stop = {:error, :new_viewers}
+
+        over = fn id ->
+          {:ok, node} = D.stat(d, @owner, id)
+          %{overwrite: true, destination_match: D.etag(node)}
+        end
+
+        # Until now the bookkeeper only reads these, and there they could change them.
+        {:ok, old} = D.create_folder(d, @owner, t.common, "Старое")
+        {:ok, deep} = D.upload(d, @owner, old.id, "Акт 2025.txt", "old")
+        assert stop == go.(["Общее", "Правила.txt"], ["Бухгалтерия", "Правила.txt"], %{})
+        assert stop == go.(["Общее", "Старое"], ["Бухгалтерия", "Счета", "Старое"], %{})
+        assert stop == go.(["Договор.docx"], ["Бухгалтерия", "Договор.docx"], %{})
+        rules = ["Общее", "Правила.txt"]
+        assert stop == go.(rules, ["Бухгалтерия", "Акт.txt"], over.(t.act))
+
+        for id <- [t.act, t.rules, deep.id],
+            do: assert({:ok, %{version: 1}} = D.stat(d, @owner, id))
+
+        for id <- [t.rules, deep.id, t.contract],
+            do: assert(@refused == D.upload_version(d, @books, id, 1, "theirs"))
+
+        # On the site somebody is told, and agrees.
+        {:ok, %{gain: [], change: [raised]}} = D.move_preview(d, @owner, t.rules, t.books)
+        assert %{account_id: "bookkeeper", before: :read, after: :write} = raised
+        told = %{shown: ["bookkeeper"]}
+        assert {:ok, _} = go.(rules, ["Бухгалтерия", "Правила.txt"], told)
+        assert {:ok, %{version: 2}} = D.upload_version(d, @books, t.rules, 1, "theirs")
+
+        # Less than before, or the same, needs no question.
+        {:ok, %{id: shelf}} = D.create_folder(d, @owner, t.top, "Архив")
+        :ok = D.grant(d, @owner, shelf, "bookkeeper", :read)
+        assert {:ok, _} = go.(["Бухгалтерия", "Счета"], ["Архив", "Счета"], %{})
+        assert @refused == D.upload_version(d, @books, t.bill, 1, "theirs")
+        assert {:ok, _} = go.(["Архив", "Счета"], ["Счета"], %{})
+        {:ok, _} = D.create_folder(d, @owner, t.books, "Ещё")
+        assert {:ok, _} = go.(["Бухгалтерия", "Акт.txt"], ["Бухгалтерия", "Ещё", "А.txt"], %{})
+        assert {:ok, _} = go.(["Бухгалтерия", "Ещё", "А.txt"], ["Бухгалтерия", "Акт.txt"], %{})
+      end
+
+      test "programs save through another file as before, wherever a client may write", c do
+        d = c.drive
+        t = romashka(c)
+        move = fn from, to, c -> D.path(d, @owner, t.top, from, {:move, to}, c) end
+
+        put = fn path, text ->
+          assert {:ok, _} = D.path(d, @owner, t.top, path, {:put, text}, %{})
+        end
+
+        # In a folder where they may write, and a file of their own in one where they read.
+        :ok = D.grant(d, @owner, t.rules, "bookkeeper", :write)
+
+        for {folder, name, id} <- [
+              {"Бухгалтерия", "Акт.txt", t.act},
+              {"Общее", "Правила.txt", t.rules}
+            ] do
+          over = fn ->
+            {:ok, node} = D.stat(d, @owner, id)
+            %{overwrite: true, destination_match: D.etag(node)}
+          end
+
+          # Most programs, and macOS from a folder that it makes beside the file.
+          put.([folder, "~new.tmp"], "one")
+
+          assert {:ok, %{id: ^id, version: 2}} =
+                   move.([folder, "~new.tmp"], [folder, name], over.())
+
+          side = name <> ".sb-1f2e3d4c-AbCdEf"
+          assert {:ok, _} = D.path(d, @owner, t.top, [folder, side], :mkdir, %{})
+          put.([folder, side, name], "two")
+
+          assert {:ok, %{id: ^id, version: 3}} =
+                   move.([folder, side, name], [folder, name], over.())
+
+          assert {:ok, %{bytes: "two"}} = D.download(d, @books, id)
+          assert {:ok, %{version: 4}} = D.upload_version(d, @books, id, 3, "theirs")
+        end
+
+        # Word and Excel rename the old one first. Both keep the rights of the folder.
+        act = ["Бухгалтерия", "Акт.txt"]
+        put.(["Бухгалтерия", "1F2E3D4C"], "three")
+        assert {:ok, _} = move.(act, ["Бухгалтерия", "~WRL0001.tmp"], %{})
+        assert {:ok, new} = move.(["Бухгалтерия", "1F2E3D4C"], act, %{})
+        assert {:ok, %{bytes: "three"}} = D.download(d, @books, new.id)
+        assert {:ok, %{version: 2}} = D.upload_version(d, @books, new.id, 1, "theirs")
+
+        # Another folder beside the file is no such folder, whatever lies in it.
+        {:ok, %{id: side}} = D.create_folder(d, @owner, t.common, "Правила.txt.old")
+        {:ok, _} = D.upload(d, @owner, side, "Правила.txt", "secret")
+        {:ok, rules} = D.stat(d, @owner, t.rules)
+        over = %{overwrite: true, destination_match: D.etag(rules)}
+        from = ["Общее", "Правила.txt.old", "Правила.txt"]
+        assert {:error, :new_viewers} == move.(from, ["Общее", "Правила.txt"], over)
+      end
+
       test "a move from a network drive opens nothing to somebody new", c do
         d = c.drive
         t = romashka(c)

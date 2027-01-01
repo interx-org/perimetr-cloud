@@ -12,6 +12,9 @@ defmodule PerimetrCloud.Handover do
   After the site has stopped, and before the database does, the last state is
   written with the mark of a clean stop.
 
+  A build on trial writes nothing there, neither at its start nor at its stop: the
+  one before it may return and has to read the place. See `Update.trial/2`.
+
   Without a command of the server, on Windows, the window of the owner leaves
   `<home>/service/handover-request.json`: `{place, code}`, the code on every
   system after the first, or `{accept: digest}`. The starting service does it and
@@ -20,10 +23,11 @@ defmodule PerimetrCloud.Handover do
   """
   use GenServer, shutdown: 600_000
   import PerimetrCloud.Refused, only: [need!: 2]
-  alias PerimetrCloud.{Carry, Files, Postgres, Refused, System}
+  alias PerimetrCloud.{Carry, Files, Postgres, Refused, Runtime, System, Update}
   require Logger
 
   @every 5 * 60 * 1000
+  @look 5_000
   @settings ~w(handover.key handover.json)
   @request "service/handover-request.json"
   @code "service/handover-code.txt"
@@ -405,7 +409,10 @@ defmodule PerimetrCloud.Handover do
           package: opts[:package],
           every: every,
           superseded: false,
-          on_superseded: on_superseded
+          on_superseded: on_superseded,
+          meta: opts[:meta],
+          revision: opts[:revision],
+          trial: Update.trial(home, opts[:revision]) != nil
         }
 
         last = Carry.latest(config.place, config.key)
@@ -413,9 +420,20 @@ defmodule PerimetrCloud.Handover do
 
         # The mark of a clean stop must go before people work here.
         data =
-          if last != nil and (last["finished"] or last["cluster"] != cluster) and settled?(state),
-            do: export!(data, false),
-            else: data
+          cond do
+            not settled?(state) ->
+              data
+
+            data.trial ->
+              :ok = Carry.unfinished(state)
+              data
+
+            last != nil and (last["finished"] or last["cluster"] != cluster) ->
+              export!(data, false)
+
+            true ->
+              data
+          end
 
         send(self(), :export)
         {:ok, data}
@@ -426,6 +444,15 @@ defmodule PerimetrCloud.Handover do
 
   @impl true
   def handle_info(:export, %{superseded: true} = data), do: {:noreply, data}
+
+  def handle_info(:export, %{trial: true} = data) do
+    if trial?(data) do
+      Process.send_after(self(), :export, min(data.every, @look))
+      {:noreply, data}
+    else
+      handle_info(:export, %{data | trial: false})
+    end
+  end
 
   def handle_info(:export, data) do
     case export(data, false) do
@@ -447,7 +474,36 @@ defmodule PerimetrCloud.Handover do
   def terminate(_, %{superseded: true}), do: :ok
 
   def terminate(_, data) do
-    if Postgres.running_port(data.state), do: _ = export(data, true)
+    cond do
+      data.trial and Update.trial(data.home, data.revision) != nil ->
+        Logger.warning("Handover: not written: the update of this server is not finished")
+
+      Postgres.running_port(data.state) ->
+        _ = export(data, true)
+
+      true ->
+        :ok
+    end
+  end
+
+  # Without a word from whoever updated it, a build that works has passed.
+  defp trial?(data) do
+    case Update.trial(data.home, data.revision) do
+      nil ->
+        false
+
+      :waited ->
+        true
+
+      :left ->
+        %{"host" => host, "port" => port} = data.meta
+        works = Runtime.ready?(host, port, data.state, data.revision)
+        not (works and Update.finish(data.home, data.revision))
+    end
+  rescue
+    error ->
+      Logger.warning("Handover: the update is not finished: #{inspect(error.__struct__)}")
+      true
   end
 
   # People go on working when the place is away; the next attempt follows.

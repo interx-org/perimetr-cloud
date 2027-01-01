@@ -105,6 +105,30 @@ defmodule PerimetrBase.ComputersTest do
     assert dav(token, "PUT", path <> "d.txt", "x", create).status == 403
     assert dav(token, "MKCOL", path <> "more").status == 403
 
+    # A Mac opens a file again that it has read. It gets all of it, whatever the time says.
+    later = [{"if-modified-since", "Fri, 01 Jan 2100 00:00:00 GMT"}]
+    answer = dav(token, "GET", path <> "sub/c.txt", "", later)
+    assert {answer.status, answer.resp_body} == {200, "two"}
+    answer = dav(token, "HEAD", path <> "sub/c.txt", "", later)
+    assert {answer.status, answer.resp_body} == {200, ""}
+    assert [_] = get_resp_header(answer, "etag")
+    # A time is no reason to change or remove anything, and the other header is for that.
+    [tag] = get_resp_header(answer, "etag")
+
+    for method <- ~w(PUT DELETE),
+        do:
+          assert(
+            dav(token, method, path <> "sub/c.txt", "", [{"if-match", tag} | later]).status == 412
+          )
+
+    for method <- ~w(GET HEAD DELETE),
+        do:
+          assert(
+            dav(token, method, path <> "sub/c.txt", "", [
+              {"if-unmodified-since", "Fri, 01 Jan 2100 00:00:00 GMT"}
+            ]).status == 412
+          )
+
     # A revoked folder is gone at once, the computer stays signed in.
     save(ctx.worker, "/drive/revoke", ctx.grant)
     assert folders(token) == []

@@ -6694,7 +6694,6 @@ defmodule PerimetrBase.PilotTest do
       {:ok, sid, config} = GenServer.call(room.pid, {:start, cap})
       :ok = GenServer.call(room.pid, {:socket, config.key, self()})
       {:ok, _} = GenServer.call(room.pid, {:source, config.key})
-      :ok = GenServer.call(room.pid, {:polled, config.key})
       %{sid: sid, key: config.key, ident: config.editorConfig.user.id}
     end
 

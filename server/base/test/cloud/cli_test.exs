@@ -5,7 +5,7 @@ defmodule PerimetrCloud.CLITest do
 
   defmodule Parts do
     @moduledoc "Records what the command line hands to the other parts."
-    def scheduled(cfg), do: tell({:scheduled, cfg["name"]})
+    def scheduled(cfg), do: tell({:scheduled, cfg["name"], cfg["asked"]})
     def list(copies), do: copies |> File.ls!() |> Enum.sort()
     def configure(cfg, target), do: tell({:configure, cfg["name"], target})
 
@@ -134,7 +134,10 @@ defmodule PerimetrCloud.CLITest do
 
   test "commands reach the part that does the work", ctx do
     assert {0, _} = run(ctx, ["copy"])
-    assert_received {:scheduled, "test-cloud"}
+    # A copy that a person asks for removes no old versions, the one of the timer does.
+    assert_received {:scheduled, "test-cloud", true}
+    assert {0, _} = run(ctx, ["copy", "--nightly"])
+    assert_received {:scheduled, "test-cloud", nil}
     assert {0, _} = run(ctx, ["outside", "nas:/copies"])
     assert_received {:configure, "test-cloud", "nas:/copies"}
     assert {0, _} = run(ctx, ["uninstall"])

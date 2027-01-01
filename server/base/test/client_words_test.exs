@@ -47,7 +47,7 @@ defmodule PerimetrBase.ClientWordsTest do
     config = fn lang -> %{editorConfig: %{lang: lang}} end
 
     words = fn lang, outside ->
-      config.(lang) |> Page.render("/", outside) |> elem(0) |> words()
+      config.(lang) |> Page.render("0a", "/", outside) |> elem(0) |> words()
     end
 
     for lang <- Words.languages(),

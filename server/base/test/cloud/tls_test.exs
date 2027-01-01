@@ -10,6 +10,8 @@ defmodule PerimetrCloud.TLSTest do
     %{dir: dir}
   end
 
+  # Windows has no such rights: there `Files` closes the folder.
+  @tag :unix
   test "a new certificate is valid for the address and short enough for Apple", %{dir: dir} do
     assert TLS.create!(dir, @host) == :ok
     assert Enum.sort(File.ls!(dir)) == ~w(ca.crt ca.key server.crt server.key)

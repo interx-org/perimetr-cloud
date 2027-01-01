@@ -112,7 +112,13 @@ defmodule PerimetrCloud.CLI do
     status(Install.load!(home))
   end
 
-  defp command(["copy"], home, _), do: System.part(:backup).scheduled(Install.load!(home))
+  # Only the copy of the night may be followed by the removal of old versions.
+  defp command(["copy"], home, _),
+    do: home |> Install.load!() |> Map.put("asked", true) |> System.part(:backup).scheduled()
+
+  # From the timer, see `PerimetrCloud.Systemd`.
+  defp command(["copy", "--nightly"], home, _),
+    do: System.part(:backup).scheduled(Install.load!(home))
 
   defp command(["outside", target], home, _),
     do: System.part(:outside).configure(Install.load!(home), target)

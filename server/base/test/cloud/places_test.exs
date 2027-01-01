@@ -132,7 +132,9 @@ defmodule PerimetrCloud.PlacesTest do
     # A picture of 4 MB in the letters of a message, with some room for the rest of it.
     assert message in div(4 * 1_048_576 * 4, 3)..((4 * 1_048_576 * 3 / 2 - 500_000) |> trunc())
     mb = 8 * 16 + 48 * 2 + 24 * 4 + 24 + 2 * 48
-    assert Places.worst() == 36 * 3 * message + mb * 1_048_576
-    assert Places.worst() < 1_024 * 1_048_576
+    # Messages for pages that may lose their connection, and for those that have lost it.
+    kept = (36 + 32) * Places.kept()
+    assert Places.worst() == 36 * 3 * message + kept + mb * 1_048_576
+    assert Places.worst() < 1_100 * 1_048_576
   end
 end

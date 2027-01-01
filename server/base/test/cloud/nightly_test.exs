@@ -165,6 +165,8 @@ defmodule PerimetrCloud.NightlyTest do
     assert_receive {:copy, cfg, task}, 5000
     assert cfg["outside"] == "D:/Backups"
     assert cfg["keep"] == 14
+    # Old versions go after the copy of the night only, see `PerimetrCloud.Thinning`.
+    assert cfg["asked"] == true
     send(task, {:done, tag(DateTime.utc_now())})
 
     eventually(fn -> not File.exists?(req) end)

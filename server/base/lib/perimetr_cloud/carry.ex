@@ -5,7 +5,7 @@ defmodule PerimetrCloud.Carry do
 
   Database files differ between systems, so the database travels as a pg_dump.
   Document contents never change once stored; every export adds only the new ones,
-  as a pack. Both come from one snapshot. Everything in `place` is encrypted.
+  as a pack, and says which old versions are gone, see `PerimetrCloud.Thinning`. Both come from one snapshot. Everything in `place` is encrypted.
 
   The newest `carry-N` names all files that belong to state N. An export continues
   only the state this installation itself wrote or took over; otherwise the other
@@ -17,7 +17,9 @@ defmodule PerimetrCloud.Carry do
   alias PerimetrCloud.{Files, Postgres, Refused}
   alias PerimetrCloud.Carry.Sealed
 
-  @format 1
+  # 1: up to 0.2.3, which cannot read the packs of 2 and says so when it sees the number.
+  @format 2
+  @formats [1, 2]
   @database "perimetr_base_qa"
   @part 1024 * 1024
   @reserve 1024 * 1024 * 1024
@@ -32,15 +34,12 @@ defmodule PerimetrCloud.Carry do
       one boolean PRIMARY KEY DEFAULT true CHECK (one),
       series text NOT NULL, number bigint NOT NULL, digest text NOT NULL)
     """,
-    # Whether everything of this installation has been handed over.
-    "ALTER TABLE perimetr_carry.mark ADD COLUMN IF NOT EXISTS finished boolean NOT NULL DEFAULT false",
     """
     CREATE TABLE IF NOT EXISTS perimetr_carry.sent (
       kind "char" NOT NULL, workspace_id text COLLATE "C" NOT NULL, id text COLLATE "C" NOT NULL,
       part integer NOT NULL, number bigint NOT NULL,
       PRIMARY KEY (kind, workspace_id, id, part))
-    """,
-    "CREATE INDEX IF NOT EXISTS sent_number ON perimetr_carry.sent (number)"
+    """
   ]
 
   @doc "The newest state in the place, `nil` when there is none."
@@ -80,6 +79,19 @@ defmodule PerimetrCloud.Carry do
     end)
   end
 
+  @doc """
+  Notes here that people go on working while the place still tells of a clean stop. Should
+  another computer continue from there, this data stays aside as unfinished, for good.
+  """
+  def unfinished(state) do
+    with_database(state, Files.read!(Path.join(state, "cluster"), 40), fn _, conn ->
+      if query!(conn, "SELECT to_regclass('perimetr_carry.mark') IS NOT NULL") == [[true]],
+        do: query!(conn, "UPDATE perimetr_carry.mark SET finished = false")
+
+      :ok
+    end)
+  end
+
   ## Export
 
   @doc "Writes the present state. `finished: true` only after the service has stopped its work."
@@ -93,8 +105,7 @@ defmodule PerimetrCloud.Carry do
 
     try do
       with_database(state, meta["cluster"], fn port, conn ->
-        query!(conn, "CREATE SCHEMA IF NOT EXISTS perimetr_carry")
-        for sql <- @tables, do: query!(conn, sql)
+        tables!(conn)
         last = latest(place, key)
 
         result =
@@ -127,6 +138,23 @@ defmodule PerimetrCloud.Carry do
       File.rm_rf!(work)
     end
   end
+
+  # Every export does this while people work, so nothing here may wait for a table.
+  defp tables!(conn) do
+    created!(conn)
+    query!(conn, "CREATE SCHEMA IF NOT EXISTS perimetr_carry")
+    for sql <- @tables, do: query!(conn, sql)
+    # Whether everything of this installation has been handed over.
+    run = &query!(conn, &1)
+    Postgres.column!(run, "perimetr_carry.mark", "finished", "boolean NOT NULL DEFAULT false")
+
+    if query!(conn, "SELECT to_regclass('perimetr_carry.sent_number') IS NULL") == [[true]],
+      do: query!(conn, "CREATE INDEX sent_number ON perimetr_carry.sent (number)")
+  end
+
+  # For a database that no release with this column has started yet.
+  defp created!(conn),
+    do: Postgres.column!(&query!(conn, &1), "perimetr_drive.versions", "created", "timestamptz")
 
   # What this export continues: its number, the state before and the packs it keeps.
   defp base!(conn, last, place, cluster) do
@@ -163,6 +191,19 @@ defmodule PerimetrCloud.Carry do
   defp write(conn, base, meta, state, place, key, work, finished) do
     n = base.number
 
+    gone =
+      query!(conn, """
+      DELETE FROM perimetr_carry.sent s WHERE kind = 'v' AND NOT EXISTS (
+        SELECT 1 FROM perimetr_drive.versions v WHERE v.workspace_id = s.workspace_id
+          AND v.file_id = s.id AND v.version = s.part)
+      RETURNING workspace_id, id, part
+      """)
+
+    query!(conn, """
+    DELETE FROM perimetr_carry.sent s WHERE kind = 'u' AND NOT EXISTS (
+      SELECT 1 FROM perimetr_drive.uploads u WHERE u.workspace_id = s.workspace_id AND u.id = s.id)
+    """)
+
     query!(
       conn,
       """
@@ -183,10 +224,12 @@ defmodule PerimetrCloud.Carry do
       )
 
     packs =
-      if new == [],
+      if new == [] and gone == [],
         do: [],
         else: [
-          place |> Sealed.write!(name("pack", n), key, rows(conn, new)) |> Map.put(:number, n)
+          place
+          |> Sealed.write!(name("pack", n), key, rows(conn, new, gone))
+          |> Map.put(:number, n)
         ]
 
     [[versions, pieces]] = query!(conn, count())
@@ -236,17 +279,21 @@ defmodule PerimetrCloud.Carry do
   end
 
   # One row in memory at a time; the largest has 1 MB of contents.
-  defp rows(conn, new) do
-    Stream.flat_map(new, fn
+  defp rows(conn, new, gone) do
+    Stream.flat_map(new ++ gone, fn
       ["v", workspace, file, version] ->
-        [[payload, upload, size]] =
+        [[payload, upload, size, created]] =
           query!(
             conn,
-            "SELECT payload, upload_id, object_size FROM perimetr_drive.versions WHERE workspace_id = $1 AND file_id = $2 AND version = $3",
+            "SELECT payload, upload_id, object_size, created FROM perimetr_drive.versions WHERE workspace_id = $1 AND file_id = $2 AND version = $3",
             [workspace, file, version]
           )
 
-        [:erlang.term_to_binary({"v", [workspace, file, version, payload, upload, size]})]
+        row = [workspace, file, version, payload, upload, size, created]
+        [:erlang.term_to_binary({"v", row})]
+
+      [_, _, _] = version ->
+        [:erlang.term_to_binary({"g", version})]
 
       ["u", workspace, upload, 0] ->
         starts =
@@ -456,21 +503,41 @@ defmodule PerimetrCloud.Carry do
   defp restore_rows(conn, place, last, key) do
     # Pieces of an incomplete upload were not carried; the program sends it again.
     query!(conn, "DELETE FROM perimetr_drive.uploads WHERE NOT published")
+    created!(conn)
 
     for pack <- last["packs"] do
       Sealed.read!(place, pack, key, :ok, fn frame, :ok ->
         case :erlang.binary_to_term(frame, [:safe]) do
+          # Without a time if an earlier release has written it. Without its upload it is
+          # one of those that a later pack takes away.
           {"v", row} ->
             query!(
               conn,
-              "INSERT INTO perimetr_drive.versions(workspace_id, file_id, version, payload, upload_id, object_size) VALUES ($1, $2, $3, $4, $5, $6)",
-              row
+              """
+              INSERT INTO perimetr_drive.versions
+                (workspace_id, file_id, version, payload, upload_id, object_size, created)
+              SELECT $1, $2, $3::integer, $4::bytea, $5::text, $6::bigint, $7::timestamptz
+              WHERE $5::text IS NULL OR EXISTS (
+                SELECT 1 FROM perimetr_drive.uploads WHERE workspace_id = $1 AND id = $5)
+              """,
+              if(length(row) == 6, do: row ++ [nil], else: row)
+            )
+
+          {"g", version} ->
+            query!(
+              conn,
+              "DELETE FROM perimetr_drive.versions WHERE workspace_id = $1 AND file_id = $2 AND version = $3",
+              version
             )
 
           {"c", row} ->
             query!(
               conn,
-              "INSERT INTO perimetr_drive.chunks(workspace_id, upload_id, start_byte, payload, digest) VALUES ($1, $2, $3, $4, $5)",
+              """
+              INSERT INTO perimetr_drive.chunks(workspace_id, upload_id, start_byte, payload, digest)
+              SELECT $1, $2, $3::bigint, $4::bytea, $5::bytea WHERE EXISTS (
+                SELECT 1 FROM perimetr_drive.uploads WHERE workspace_id = $1 AND id = $2)
+              """,
               row
             )
         end
@@ -615,8 +682,11 @@ defmodule PerimetrCloud.Carry do
     {parts, digest} = Sealed.read!(place, name, key, [], &[&2, &1])
 
     case Jason.decode(IO.iodata_to_binary(parts)) do
-      {:ok, %{"format" => @format} = state} -> Map.put(state, "digest", digest)
-      _ -> raise Refused, "the data of the other system needs another version of the server"
+      {:ok, %{"format" => format} = state} when format in @formats ->
+        Map.put(state, "digest", digest)
+
+      _ ->
+        raise Refused, "the data of the other system needs another version of the server"
     end
   end
 

@@ -7,8 +7,8 @@ defmodule PerimetrCloud.Nightly do
   never end the service. Where `config.json` names a systemd unit, its timer
   does this; on Windows the owner window also leaves online `copy-request.json`
   jobs here so manual and nightly copies run one at a time without stopping the site.
-  While any copy runs, `service/copying.txt` is there: the control program waits for its
-  end before it stops the service for something else.
+  While any copy runs, `copying.txt` is there, in the folder `service` of Windows or beside
+  the data of a Mac: whoever stops the service for something else waits for its end.
   """
   use GenServer, shutdown: 15_000
   alias PerimetrCloud.{Backup, Files, Install, Refused}
@@ -22,7 +22,7 @@ defmodule PerimetrCloud.Nightly do
   @hour ~T[02:00:00]
   @request "service/copy-request.json"
   @failed "service/copy-failed.txt"
-  @mark "service/copying.txt"
+  @mark "copying.txt"
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -38,7 +38,10 @@ defmodule PerimetrCloud.Nightly do
   end
 
   @doc "Removes the mark of a copy that broke off with the service. Every start does this first."
-  def unmark(home), do: File.rm(Path.join(home, @mark))
+  def unmark(home), do: File.rm(mark_path(home))
+
+  @doc "Whether the service of this folder is making a copy. Of a stopped service it tells nothing."
+  def copying?(home), do: File.exists?(mark_path(home))
 
   @doc "The private folder of the copies; it is made when it is missing."
   def folder!(home), do: ensure_folder!(folder(home))
@@ -138,7 +141,13 @@ defmodule PerimetrCloud.Nightly do
   end
 
   # Without the mark a copy is only less protected, so a failure here stops nothing.
-  defp mark(home), do: File.write(Path.join(home, @mark), "copy")
+  defp mark(home), do: File.write(mark_path(home), "copy")
+
+  # Only the installer of Windows makes the folder `service`.
+  defp mark_path(home) do
+    service = Path.join(home, "service")
+    Path.join(if(File.dir?(service), do: service, else: home), @mark)
+  end
 
   defp later(data, wait) do
     Process.send_after(self(), :check, wait)
@@ -166,6 +175,7 @@ defmodule PerimetrCloud.Nightly do
 
       case req_path |> Files.read!(4096) |> Jason.decode!() do
         %{"action" => "copy"} ->
+          cfg = Map.put(cfg, "asked", true)
           :ok = PerimetrCloud.System.part(:backup).scheduled(cfg)
 
         %{"action" => "outside", "target" => target} when is_binary(target) ->

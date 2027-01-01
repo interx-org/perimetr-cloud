@@ -23,10 +23,15 @@ defmodule PerimetrCloud.External.Places do
   # A browser may cut a message in two. The web server learns how long both parts are together
   # only when it has both, and joining what has arrived takes some room too.
   @connection 3 * @message
+  # What `PerimetrCloud.Office.Line` keeps of the last messages to a page, in case that it loses
+  # its connection.
+  @kept 524_288
   # Kind: for all, for one person, bytes of each.
   @kinds %{
     # An open document, and a few more while a lost connection is replaced by a new one.
-    socket: {36, 10, @connection},
+    socket: {36, 10, @connection + @kept},
+    # Somebody who has lost the connection and is waited for. That is no connection any more.
+    away: {32, 10, @kept},
     # The same message of a browser without WebSocket, see `PerimetrCloud.Office.Gateway`. It
     # arrives in pieces, which are joined at the end. Or a text of 2 MB on its page: as it is,
     # in base64, and that in the page before and after the frame is around it.
@@ -58,6 +63,9 @@ defmodule PerimetrCloud.External.Places do
 
   @doc "The most that one connection holds."
   def connection, do: @connection
+
+  @doc "How much is kept for a page that may return."
+  def kept, do: @kept
 
   @doc """
   The pictures that one message has room for. The page refuses a larger one itself: when
@@ -94,6 +102,7 @@ defmodule PerimetrCloud.External.Places do
         connect(person, session, tries - 1)
 
       :ok ->
+        Process.put({__MODULE__, :socket}, true)
         :ok
 
       _ ->
@@ -101,7 +110,10 @@ defmodule PerimetrCloud.External.Places do
     end
   end
 
-  @doc "Gives back what `take/3` got, if there is something. Forget it before that."
+  @doc "Whether this process has such a place."
+  def held?(kind), do: Process.get({__MODULE__, kind}) == true
+
+  @doc "Gives back what `take/3` or `connect/3` got, if there is something. Forget it before."
   def leave(kind) do
     if Process.delete({__MODULE__, kind}) do
       :erlang.garbage_collect()

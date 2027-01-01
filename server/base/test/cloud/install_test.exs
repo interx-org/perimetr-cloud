@@ -96,6 +96,10 @@ defmodule PerimetrCloud.InstallTest do
       timer = File.read!(Path.join(ctx.units, "perimetr-cloud-copy.timer"))
       assert timer =~ "Persistent=true" and timer =~ "02:00:00 UTC"
       assert ["enable", "--now", "perimetr-cloud-copy.timer"] in Host.get(:log)
+
+      assert File.read!(Path.join(ctx.units, "perimetr-cloud-copy.service")) =~
+               ~r{/bin/perimetr copy --nightly$}m
+
       assert Install.load!(ctx.home)["revision"] == @new
     end
 

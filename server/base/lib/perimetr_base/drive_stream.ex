@@ -1,7 +1,7 @@
 defmodule PerimetrBase.DriveStream do
   @moduledoc false
   import Plug.Conn
-  alias PerimetrBase.Drive
+  alias PerimetrBase.{Drive, DriveReaders}
   alias PerimetrDrive, as: D
 
   def download(conn, session, n, root, type \\ "application/octet-stream") do
@@ -52,7 +52,9 @@ defmodule PerimetrBase.DriveStream do
               )
             end
 
-            serve(c, read, status, offset, count)
+            # Nobody removes this version as long as it is being read.
+            work = fn -> serve(c, read, status, offset, count) end
+            with :gone <- DriveReaders.read(n.id, n.version, work), do: send_resp(c, 503, "")
         end
     end
   end

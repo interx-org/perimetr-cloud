@@ -56,12 +56,13 @@ Type: filesandordirs; Name: "{app}\releases"
 
 [Code]
 var
-  Kept, Present, Moving: Boolean;
-  Known, KnownName, KnownVersion, Problem: String;
+  Kept, Present, Moving, Begun, Halted: Boolean;
+  Known, KnownName, KnownVersion, ListedName, ListedVersion, Problem: String;
   KnownPort: Integer;
   Entry: TOutputMsgMemoWizardPage;
 
 const
+  Own = 'Software\Perimetr\{#Service}';
   Listed = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\org.interx.perimetr.server.{#Service}_is1';
 
 function Data: String;
@@ -153,6 +154,28 @@ begin
   if (Code < 0) or (Code >= 8) then RaiseException('Не записан ' + Name + ': код ' + IntToStr(Code));
 end;
 
+{ Какая версия лежит в папке service или previous. Это имя Take записывает последним. }
+function Holds(const Folder: String): String;
+var
+  Text: AnsiString;
+begin
+  Result := '';
+  if LoadStringFromFile(ExpandConstant('{app}\') + Folder + '\release', Text) then Result := Trim(String(Text));
+end;
+
+{ Прошлую установку могли прервать: тогда в service уже не Known, а Known цела в previous. }
+function CanReturn: Boolean;
+begin
+  Result := (Holds('service') = Known) or (Holds('previous') = Known);
+end;
+
+{ С какой версией данные работали последней: после прерванной установки это может быть уже не Known. }
+function DataBuild: String;
+begin
+  Result := Copy(Field(ReadClosed(Data + '\state', 'installation.json'), 'revision'), 1, 12);
+  if Result = '' then Result := Known;
+end;
+
 { Содержимое проверяет служба, когда готовит редактор. }
 function NeedEditor: Boolean;
 var
@@ -166,11 +189,10 @@ begin
   Result := False;
   Kept := DirExists(Data);
   Present := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\{#Service}');
-  if not RegQueryStringValue(HKLM, 'Software\Perimetr\{#Service}', 'Build', Known) then Known := '';
-  if not RegQueryStringValue(HKLM, Listed, 'DisplayName', KnownName) then KnownName := '';
-  if not RegQueryStringValue(HKLM, Listed, 'DisplayVersion', KnownVersion) then KnownVersion := '';
+  if not RegQueryStringValue(HKLM, Own, 'Build', Known) then Known := '';
+  if not RegQueryStringValue(HKLM, Listed, 'DisplayName', ListedName) then ListedName := '';
+  if not RegQueryStringValue(HKLM, Listed, 'DisplayVersion', ListedVersion) then ListedVersion := '';
   if Kept then KnownPort := Number(ReadClosed(Data, 'connect.json'), 'port');
-  Moving := Kept and (Known <> '{#Build}');
   if (Kept or Present) and (Known = '') then
     SuppressibleMsgBox('Папка ' + Data + ' или служба {#Service} уже есть, но этот установщик их не создавал. Ничего не изменено.', mbError, MB_OK, IDOK)
   else if Present and not Kept then
@@ -186,25 +208,10 @@ begin
   Entry := CreateOutputMsgMemoPage(wpInstalling, 'Первый вход', 'Сохраните эти данные', 'Код действует один раз. Никому его не пересылайте.', '');
 end;
 
-{ Если обновление запущено из perimetr-control.exe update, переименование освобождает имя файла без перезагрузки. }
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  Exe, Old: String;
-begin
-  Result := '';
-  Exe := ExpandConstant('{app}\control\perimetr-control.exe');
-  Old := ExpandConstant('{app}\control\perimetr-control.old');
-  if FileExists(Exe) then
-  begin
-    DeleteFile(Old);
-    RenameFile(Exe, Old);
-  end;
-end;
-
 { По этой записи узнаются данные; она остаётся после удаления. }
 procedure Remember;
 begin
-  if not RegWriteStringValue(HKLM, 'Software\Perimetr\{#Service}', 'Build', '{#Build}') then RaiseException('Не записана версия');
+  if not RegWriteStringValue(HKLM, Own, 'Build', '{#Build}') then RaiseException('Не записана версия');
 end;
 
 procedure Settings;
@@ -220,8 +227,16 @@ begin
   Remember;
 end;
 
+function Running: Boolean;
+begin
+  Result := Run('cmd.exe', '/d /c sc.exe query {#Service} | find "RUNNING"') = 0;
+end;
+
+{ Запись Stopped переживает и обрыв: сервер работал, его остановил установщик, и с тех пор он не ответил. }
 procedure StopServer;
 begin
+  if Running then RegWriteStringValue(HKLM, Own, 'Stopped', '1');
+  Halted := True;
   Need('Остановка службы', 'WindowsPowerShell\v1.0\powershell.exe', '-NoProfile -Command "Stop-Service {#Service} -ErrorAction Stop"');
 end;
 
@@ -237,6 +252,100 @@ procedure Start;
 begin
   Need('Автозапуск службы', 'sc.exe', 'config {#Service} start= auto');
   Need('Запуск службы', 'sc.exe', 'start {#Service}');
+  Halted := False;
+end;
+
+function Site(const Json: String): String;
+begin
+  Result := 'https://' + Field(Json, 'ip') + ':' + IntToStr(Port) + '/';
+end;
+
+function Answers(const Json: String): Boolean;
+begin
+  Result := (Json <> '') and (Run('curl.exe', '-k -s -f -m 3 -o NUL ' + Site(Json) + 'health') = 0);
+  if Result then RegDeleteValue(HKLM, Own, 'Stopped');
+end;
+
+{ Установка не дошла до конца, а служба из-за неё стоит. Окна установщика в это время может уже не быть. }
+function Resume: String;
+var
+  I: Integer;
+begin
+  Result := '';
+  if not Halted then exit;
+  Halted := False;
+  Run('sc.exe', 'config {#Service} start= auto');
+  { Остановленную человеком не запускаем. }
+  if not RegValueExists(HKLM, Own, 'Stopped') then exit;
+  for I := 1 to 120 do
+  begin
+    if not Running then Run('sc.exe', 'start {#Service}');
+    if Answers(ReadClosed(Data, 'connect.json')) then exit;
+    Sleep(1000);
+  end;
+  Result := ' Сервер НЕ запустился снова: его файлы могли замениться не полностью. Запустите установщик ещё раз. Данные и копии остались в ' + Data + ', журнал: ' + Data + '\service\service.log';
+end;
+
+{ Куда возвращаться, если новая версия не запустится. Оборванную установку сервер через 20 минут работы признаёт удавшейся сам, но в реестр ему писать нельзя: там до сих пор версия до неё. }
+procedure Recall;
+var
+  Build, Before: String;
+begin
+  Build := Holds('service');
+  if (Build <> '') and (DataBuild = Build) and (ReadClosed(Data + '\service', 'update.json') = '') and (Trim(ReadClosed(Data + '\service', 'update-trial.json')) = '') then Known := Build;
+  Moving := Kept and (Known <> '{#Build}');
+  KnownName := ListedName;
+  KnownVersion := ListedVersion;
+  { После прерванной установки в списке программ стоит уже новая версия. }
+  if RegQueryStringValue(HKLM, Own, 'Before', Before) and (Before = Known) then
+  begin
+    RegQueryStringValue(HKLM, Own, 'BeforeName', KnownName);
+    RegQueryStringValue(HKLM, Own, 'BeforeVersion', KnownVersion);
+  end;
+  if not Moving then exit;
+  { На случай, если установку прервут. Before последним: без него остальное не читается. }
+  RegWriteStringValue(HKLM, Own, 'Build', Known);
+  RegWriteStringValue(HKLM, Own, 'BeforeName', KnownName);
+  RegWriteStringValue(HKLM, Own, 'BeforeVersion', KnownVersion);
+  RegWriteStringValue(HKLM, Own, 'Before', Known);
+end;
+
+{ Прежний сервер работает, пока копируются файлы новой версии. А если в service уже эта версия, она держит те самые файлы, и остановить её надо раньше. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Exe, Old: String;
+begin
+  Result := '';
+  Begun := True;
+  Halted := Present and RegValueExists(HKLM, Own, 'Stopped');
+  if Present and (Holds('service') = '{#Build}') then
+  try
+    if Running then StopServer else Pause;
+  except
+    Result := 'Служба сервера не остановилась, поэтому ничего не изменено. Закройте установщик, подождите несколько минут и запустите его ещё раз. Если не поможет, перезагрузите компьютер. ' + GetExceptionMessage;
+  end;
+  if Result <> '' then exit;
+  Recall;
+  { Если обновление запущено из perimetr-control.exe update, переименование освобождает имя файла без перезагрузки. }
+  Exe := ExpandConstant('{app}\control\perimetr-control.exe');
+  Old := ExpandConstant('{app}\control\perimetr-control.old');
+  if FileExists(Exe) then
+  begin
+    DeleteFile(Old);
+    RenameFile(Exe, Old);
+  end;
+end;
+
+{ Сюда приходит и отменённая установка: к этому времени Inno Setup убрал файлы, которых до неё не было. }
+procedure DeinitializeSetup;
+var
+  Exe, Told: String;
+begin
+  if not Begun then exit;
+  Exe := ExpandConstant('{app}\control\perimetr-control.exe');
+  if not FileExists(Exe) then RenameFile(ExpandConstant('{app}\control\perimetr-control.old'), Exe);
+  Told := Resume;
+  if Told <> '' then SuppressibleMsgBox('Установка не завершена.' + Told, mbError, MB_OK, IDOK);
 end;
 
 procedure Take(const From, Target: String);
@@ -303,7 +412,7 @@ end;
 procedure WaitForSite(const Copying: Boolean);
 var
   Quiet, All: Integer;
-  Json, Address, Code, Reason: String;
+  Json, Code, Reason: String;
 begin
   while (Quiet < 120) and (All < 7200) do
   begin
@@ -319,26 +428,22 @@ begin
       Reason := Trim(ReadClosed(Data + '\service', 'address-failed.txt'));
       if Reason <> '' then RaiseException(Reason);
     end;
-    if Copying and (ReadClosed(Data + '\service', 'update.json') <> '') and (Run('cmd.exe', '/d /c sc.exe query {#Service} | find "RUNNING"') = 0) then
+    if Copying and (ReadClosed(Data + '\service', 'update.json') <> '') and Running then
       WizardForm.StatusLabel.Caption := 'Копия данных перед обновлением'
     else
       Quiet := Quiet + 1;
     WizardForm.Refresh;
     Json := ReadClosed(Data, 'connect.json');
-    if Json <> '' then
+    if Answers(Json) then
     begin
-      Address := 'https://' + Field(Json, 'ip') + ':' + IntToStr(Port) + '/';
-      if Run('curl.exe', '-k -s -f -m 3 -o NUL ' + Address + 'health') = 0 then
-      begin
-        SaveStringToFile(ExpandConstant('{app}\connect.json'), AnsiString(Json), False);
-        Code := Trim(ReadClosed(Data + '\state\data', 'setup.code'));
-        if Code = '' then Code := 'уже использован, войдите со своим паролем';
-        Entry.RichEditViewer.Text :=
-          'Адрес: ' + Address + #13#10#13#10 + 'Код первого входа: ' + Code + #13#10#13#10 +
-          'Файл подключения для программ на компьютерах: ' + ExpandConstant('{app}\connect.json') + #13#10#13#10 +
-          'Редактор документов готовится ещё несколько минут.';
-        exit;
-      end;
+      SaveStringToFile(ExpandConstant('{app}\connect.json'), AnsiString(Json), False);
+      Code := Trim(ReadClosed(Data + '\state\data', 'setup.code'));
+      if Code = '' then Code := 'уже использован, войдите со своим паролем';
+      Entry.RichEditViewer.Text :=
+        'Адрес: ' + Site(Json) + #13#10#13#10 + 'Код первого входа: ' + Code + #13#10#13#10 +
+        'Файл подключения для программ на компьютерах: ' + ExpandConstant('{app}\connect.json') + #13#10#13#10 +
+        'Редактор документов готовится ещё несколько минут.';
+      exit;
     end;
     Sleep(1000);
   end;
@@ -361,12 +466,22 @@ begin
   end;
 end;
 
+{ До этого сервер ничего не пишет в общую папку нескольких компьютеров: вернувшаяся прежняя версия её бы не прочитала. Если запись не удалась, обновление всё равно удалось: через 20 минут работы сервер решит это сам. }
+procedure Approve;
+begin
+  try
+    WriteClosed(Data + '\service', 'update-trial.json', '');
+  except
+    Log('Server: approve: ' + GetExceptionMessage);
+  end;
+end;
+
 function Return: String;
 begin
   try
     Pause;
     Take('previous', 'service');
-    Request('{#Build}', Known, ',"back":true');
+    Request(DataBuild, Known, ',"back":true');
     Start;
     WaitForSite(False);
     { К этому времени в списке программ Windows уже стоит новая версия. }
@@ -388,24 +503,31 @@ begin
     Settings;
     if Present then
     begin
+      if Moving and not CanReturn then
+        SuppressibleMsgBox('Прошлое обновление прервали, и прежней версии на диске не осталось. Если новая не запустится, вернуть прежнюю не получится.', mbInformation, MB_OK, IDOK);
       Pause;
-      if Moving then Take('service', 'previous');
+      { Пока копировались файлы, она могла признать себя. }
+      Recall;
+      if Moving and CanReturn and (Holds('previous') <> Known) then Take('service', 'previous');
       Switched := Moving;
     end;
     Take('next', 'service');
     Service;
     Firewall;
     if Kept then WriteClosed(Data + '\service', 'update-failed.txt', '');
-    if Moving then Request(Known, '{#Build}', '');
+    if Moving then Request(DataBuild, '{#Build}', '');
     RequestAddress;
     Start;
     WaitForSite(Moving);
     Remember;
     Prune;
+    if Moving then Approve;
   except
     Problem := GetExceptionMessage;
     Log('Server: ' + Problem);
-    if Switched then Problem := Problem + Return;
+    if Switched and CanReturn then Problem := Problem + Return;
+    if Switched and not CanReturn then Problem := Problem + ' Прежней версии на диске нет, вернуть её нельзя. Запустите установщик ещё раз. Данные и копии остались в ' + Data;
+    if not Switched then Problem := Problem + Resume;
     Entry.RichEditViewer.Text := 'Установка не завершена. ' + Problem;
     SuppressibleMsgBox('Установка не завершена. ' + Problem, mbError, MB_OK, IDOK);
   end;

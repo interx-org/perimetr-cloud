@@ -115,8 +115,10 @@ defmodule PerimetrBase.HTML do
   end
 
   defp nav(user, csrf) do
+    # Without a way in from outside nobody of a client could sign in.
     clients =
-      if PerimetrBase.Gate.drive?(), do: ~s(<a href="/clients">#{ht("clients.title")}</a>)
+      if PerimetrBase.Gate.drive?() and PerimetrCloud.External.editor(),
+        do: ~s(<a href="/clients">#{ht("clients.title")}</a>)
 
     admin =
       if user["role"] == "owner",

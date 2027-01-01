@@ -249,7 +249,8 @@ defmodule PerimetrCloud.Runtime do
         # Stops after the editor, so what people outside typed is still saved.
         {PerimetrCloud.External, opts},
         {__MODULE__.Engine, opts},
-        {PerimetrCloud.Nightly, opts}
+        {PerimetrCloud.Nightly, opts},
+        {PerimetrCloud.Thinning, opts}
       ],
       strategy: :one_for_all,
       max_restarts: 0

@@ -1,4 +1,6 @@
-<!doctype html><html lang="@@lang@@" dir="@@dir@@"><meta charset="utf-8"><title>@@title@@ · ONLYOFFICE</title><style nonce="@@nonce@@">body{margin:0;display:grid;grid-template-rows:40px 1fr;height:100dvh;font:14px system-ui;background:#f4f6f7}header{background:#123d3b;color:white;display:flex;align-items:center;padding:0 18px;gap:24px}a{color:white}#state{margin-inline-start:auto;text-align:end;line-height:1.2}main{min-height:0}iframe{border:none;display:block}#closing{position:fixed;inset:40px 0 0;background:#f4f6f7d9;display:grid;place-items:center;font-size:18px}#closing[hidden]{display:none}#convert{font:inherit;padding:4px 12px;border:0;border-radius:6px;background:white;color:#123d3b;cursor:pointer;white-space:nowrap}#convert:disabled{opacity:.6}#convert[hidden]{display:none}header:has(#convert:not([hidden]))>:not(#state){white-space:nowrap}@media(max-width:1000px){header:has(#convert:not([hidden]))>span:not(#state){display:none}}</style><header><b>◩ @@title@@</b><a id="back" href="@@back@@">@@home@@</a><span>ONLYOFFICE Docs Community</span><span id="state" role="status">@@opening@@</span><button type="button" id="convert" hidden></button></header><main><div id="live"></div></main><div id="closing" tabindex="-1" hidden>@@closing@@</div><script src="/web-apps/apps/api/documents/api.js"></script><script nonce="@@nonce@@">const config=@@config@@,handover=@@handover@@;const words=@@words@@;const statusEl=document.querySelector('#state');
+<!doctype html><html lang="@@lang@@" dir="@@dir@@"><meta charset="utf-8"><title>@@title@@ · ONLYOFFICE</title><style nonce="@@nonce@@">body{margin:0;display:grid;grid-template-rows:40px 1fr;height:100dvh;font:14px system-ui;background:#f4f6f7}header{background:#123d3b;color:white;display:flex;align-items:center;padding:0 18px;gap:24px}a{color:white}#state{margin-inline-start:auto;text-align:end;line-height:1.2}main{min-height:0}iframe{border:none;display:block}#closing{position:fixed;inset:40px 0 0;background:#f4f6f7d9;display:grid;place-items:center;font-size:18px}#closing[hidden]{display:none}#convert,#again{font:inherit;padding:4px 12px;border:0;border-radius:6px;background:white;color:#123d3b;cursor:pointer;white-space:nowrap}#convert:disabled{opacity:.6}#convert[hidden],#again[hidden]{display:none}header:has(#convert:not([hidden]))>:not(#state){white-space:nowrap}@media(max-width:1000px){header:has(#convert:not([hidden]))>span:not(#state){display:none}}</style><header><b>◩ @@title@@</b><a id="back" href="@@back@@">@@home@@</a><span>ONLYOFFICE Docs Community</span><span id="state" role="status">@@opening@@</span><button type="button" id="convert" hidden></button><button type="button" id="again" hidden>@@reload@@</button></header><main><div id="live"></div></main><div id="closing" tabindex="-1" hidden>@@closing@@</div><script src="/web-apps/apps/api/documents/api.js"></script><script nonce="@@nonce@@">const page='@@page@@';const config=@@config@@,handover=@@handover@@;const words=@@words@@;const statusEl=document.querySelector('#state');
+// The server knows by this name which of the open documents is meant.
+const call=(path,options)=>fetch(path,{cache:'no-store',headers:{'x-page':page},...options});
 // Why this file is only read here, or how it was made. The editor needs no such field.
 let note,pdf,view,editMode,editor,unreadable,locked,most;
 // 'modified': the editor holds changes that the engine has not confirmed. It clears
@@ -66,8 +68,50 @@ send.call(this,api,part.map(i=>images[i]),got=>{part.forEach((i,n)=>{if(got?.[n]
 // The editor forgets who waits as soon as this returns.
 setTimeout(next,0)},...rest)};next()}}
 }
+// The editor is some two hundred scripts, and some use others without naming them. Its loader
+// runs them as they arrive. With a part of them in the cache a script then sometimes comes too
+// early, fails, and the editor stays behind its cover for ever. Here they run in the order in
+// which the loader asks for them. This works because the first page of a new frame keeps the
+// window that the empty frame had. The loader would also give up a slow line after 30 s and ask
+// the person to wait; instead this page watches it, see `watch`.
+function inOrder(w,l){let own;
+const wish={waitSeconds:0,onNodeCreated(node){node.async=false;l.asked++;
+node.addEventListener('load',()=>{l.came++});node.addEventListener('error',()=>{l.came++;l.broken=true})}};
+try{Object.defineProperty(w,'require',{configurable:true,enumerable:true,get:()=>own,set(v){
+if(v&&typeof v==='object'){v=Object.assign({},v,wish);w.performance.setResourceTimingBufferSize?.(5000);w.addEventListener('error',()=>{l.broken=true})}own=v}});
+// The editor takes its connection from here if there is one. It tells the server with every new
+// connection how many messages it has read, and gets those that were lost with the last one.
+// It also says which page this is: another one may have a document open, too.
+w.io=options=>{const socket=own('socketio')({...options,query:{...options.query,page}}),say=options.auth;say.seen=0;socket.on('message',()=>{say.seen++});return socket}}catch(_){}}
+// Whether the editor comes to life: `came` of the `asked` scripts are here, `broken` means that
+// one of them failed, and `still` counts the seconds in which nothing at all has arrived while
+// no script was on its way. So neither a slow line nor a busy computer looks like a dead editor.
+// Once the editor is there, a large file or a question to the person may take any time, and an
+// error is none of a script that is missing. Then only the person opens the document again.
+let life,tries=0;const againEl=document.querySelector('#again');
+function watched(){life.over=true;againEl.hidden=true}
+function born(){watched();life.done=true;tries=0}
+function watch(){const l=life,b=document.body.dataset;if(l.over||ending||b.close)return;
+if(denied||b.error){watched();return}
+l.ticks++;let n=l.came+(b.app?1:0);try{n+=document.querySelector('iframe').contentWindow.performance.getEntriesByType('resource').length}catch(_){}
+if(n!==l.seen){l.seen=n;l.still=0}else if(l.came>=l.asked)l.still++;
+if(!b.app&&l.still>=(l.broken?5:45)){again();return}
+// The desktop clients show the page only when it is ready, or has something to say.
+if(l.ticks>=20){l.text=words.slow;b.ready='yes';show()}
+if(l.ticks>=60)againEl.hidden=false}
+// The same document from the start: a new session, and a new frame for the editor.
+async function again(own=false){const l=life;watched();if(own)tries=0;else if(tries>=2){dead();return}
+tries++;l.text=words.again;show();let answer={},gone=false;
+try{const r=await call('/session-again',{method:'POST'});gone=r.status===403;answer=await r.json()}catch(_){}
+if(life!==l)return;
+if(answer.config)relaunch(answer.config);else if(own&&gone)location.assign(document.querySelector('#back').href);else dead(answer.note)}
+function dead(text){life.text=text||words.failed;document.body.dataset.ready='yes';show();againEl.hidden=false}
+againEl.addEventListener('click',()=>again(true));
+setInterval(watch,1000);
 let cell=false;
 function show(){if(statusEl.dataset.notice||saveError)return;
+// The document is not open before the editor says so.
+if(!life.done){statusEl.textContent=life.text;return}
 if(modified||cell)statusEl.textContent=words.editing;
 else if(server==='saved')statusEl.textContent=words.saved;
 else if(server==='saving'||edited)statusEl.textContent=words.saving;
@@ -77,17 +121,18 @@ const why=!!note&&statusEl.textContent===note;statusEl.dir=why?'auto':'';statusE
 let typed=0;
 const events={onAppReady:()=>{document.querySelector('iframe').contentWindow.addEventListener('keydown',()=>{typed=performance.now()},true);document.body.dataset.app=Math.round(performance.now());
 // The question for the password must not wait behind the cover of a desktop client.
-if(locked)document.body.dataset.ready='yes'},onDocumentReady:()=>{document.body.dataset.doc=Math.round(performance.now());if(editMode&&!view)keepLetters();if(editMode&&most)pictures(document.querySelector('iframe').contentWindow,most);show();document.body.dataset.ready='yes'},// Without the right to edit the editor leaves the engine, and calls that a lost connection.
+if(locked){document.body.dataset.ready='yes';born()}},onDocumentReady:()=>{document.body.dataset.doc=Math.round(performance.now());born();if(editMode&&!view)keepLetters();if(editMode&&most)pictures(document.querySelector('iframe').contentWindow,most);show();document.body.dataset.ready='yes'},// Without the right to edit the editor leaves the engine, and calls that a lost connection.
 onInfo:e=>{if(ended&&e.data?.connection==='reconnecting')try{document.querySelector('iframe').contentWindow.Common.UI.TooltipManager.closeTip('disconnect')}catch(_){}},
 onError:e=>{saveError=true;if(!statusEl.dataset.notice)statusEl.textContent=unreadable&&!document.body.dataset.doc?unreadable:words.error.replace('%{code}',e.data.errorCode);convertEl.hidden=true;document.body.dataset.error=e.data.errorCode},onDocumentStateChange:e=>{if(view)return;const now=!!e.data;if(now&&!modified)since=performance.now();modified=now;if(now)edited=true;else soon();server=server==='saved'?'saving':server;show()}};
 function launch(config){note=config.note;pdf=config.documentType==='pdf';editMode=config.editorConfig.mode==='edit';unreadable=config.unreadable;locked=!!config.locked;most=config.picture;view=(pdf||!!unreadable)&&!editMode;const offer=config.convert;for(const name of ['note','convert','unreadable','locked','picture'])delete config[name];
 convertEl.hidden=!offer;if(offer)convertEl.textContent=offer.label;texts=offer;
-editor=new DocsAPI.DocEditor('live',{...config,events})}
+life={asked:0,came:0,seen:0,still:0,ticks:0,text:words.opening};againEl.hidden=true;
+editor=new DocsAPI.DocEditor('live',{...config,events});inOrder(document.querySelector('iframe')?.contentWindow,life)}
 // A file of an old format is only shown. The button makes one of the new format, or
 // takes the one that exists, and goes on with it in this window.
 let texts,agreed='',turn=0;const convertEl=document.querySelector('#convert');
 convertEl.addEventListener('click',async()=>{convertEl.disabled=true;note=texts.working;show();let answer={};
-try{const r=await fetch('/session-convert',{method:'POST',cache:'no-store',body:agreed});answer=await r.json()}catch(_){}
+try{const r=await call('/session-convert',{method:'POST',body:agreed});answer=await r.json()}catch(_){}
 convertEl.disabled=false;
 if(answer.config){relaunch(answer.config);return}
 note=answer.note||texts.failed;if(answer.macros)agreed='macros';if(answer.label)convertEl.textContent=answer.label;show()});
@@ -116,7 +161,7 @@ const warnings=words.warnings;
 // After these the document has ended for good, and there is nothing more to ask.
 const last=['reopen','reopen_copy','copy_end','copies_end'];
 let timer=0,denied=false,changes=0;
-async function ask(save){let code='pending';const at=turn;const before=modified||open(),mark=changes;try{const r=await fetch(save?'/session-save':'/session-state',{method:save?'POST':'GET',cache:'no-store',signal:AbortSignal.timeout(8000)});if(r.ok)code=await r.text()}catch(_){}
+async function ask(save){let code='pending';const at=turn;const before=modified||open(),mark=changes;try{const r=await call(save?'/session-save':'/session-state',{method:save?'POST':'GET',signal:AbortSignal.timeout(8000)});if(r.ok)code=await r.text()}catch(_){}
 // The answer belongs to the document before.
 if(at!==turn)return'saving';
 if(warnings[code]){statusEl.style.color='#ffdf95';statusEl.textContent=warnings[code];statusEl.dataset.notice=code}
@@ -132,7 +177,9 @@ while(performance.now()<end&&!denied){if(held.length);else if(modified||open()){
 await new Promise(done=>setTimeout(done,150))}return false}
 // For the windows of the desktop clients. They read the result from the data attribute.
 let closing=0,bye=null;
-function goodbye(){return fetch('/session-close',{method:'POST',signal:AbortSignal.timeout(2000)}).catch(()=>{})}
+function goodbye(){return call('/session-close',{method:'POST',keepalive:true,signal:AbortSignal.timeout(2000)}).catch(()=>{})}
+// For whoever leaves the server does not wait as for somebody whose connection is lost.
+addEventListener('pagehide',e=>{if(!e.persisted)goodbye()});
 window.perimetrClose=async limit=>{const turn=++closing,cover=document.querySelector('#closing');cover.hidden=false;cover.focus();document.body.dataset.close='wait';
 const ok=document.body.dataset.ready!=='yes'||await saveAll(limit);
 // Lets the document be opened again at once. Without an answer it only takes longer.

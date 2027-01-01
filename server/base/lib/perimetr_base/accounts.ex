@@ -1,6 +1,7 @@
 defmodule PerimetrBase.Accounts do
   @moduledoc false
   alias PerimetrBase.{Computers, DB, Gate, Input, Password, Storage}
+  alias PerimetrCloud.Office.Rooms
 
   def current(_conn, nil), do: nil
 
@@ -88,6 +89,7 @@ defmodule PerimetrBase.Accounts do
   def logout(conn, user, sid) do
     DB.run(conn, "DELETE FROM sessions WHERE digest = $1", [Password.digest(sid)])
     DB.audit(conn, user["id"], "logout")
+    Rooms.recheck()
     :logout
   end
 
@@ -117,5 +119,8 @@ defmodule PerimetrBase.Accounts do
   defp hash(conn, id),
     do: DB.one(conn, "SELECT password_hash FROM users WHERE id = $1", [id])["password_hash"]
 
-  def revoke(conn, id), do: DB.run(conn, "DELETE FROM sessions WHERE user_id = $1", [id])
+  def revoke(conn, id) do
+    DB.run(conn, "DELETE FROM sessions WHERE user_id = $1", [id])
+    Rooms.recheck()
+  end
 end

@@ -175,7 +175,13 @@ defmodule PerimetrBase.DriveEditor do
 
   # One page of history, newest first. A time or an author is present only if it
   # was stored: neither uploads nor DAV writes leave them.
+  # Where only one version an hour is left, a page may find none. Then it goes on.
   def history(ctx, id, before) do
+    with {:ok, %{versions: [], before: next}} when next != nil <- history_page(ctx, id, before),
+         do: history(ctx, id, next)
+  end
+
+  defp history_page(ctx, id, before) do
     d = Drive.handle()
 
     with true <- D.Input.node_id?(id),

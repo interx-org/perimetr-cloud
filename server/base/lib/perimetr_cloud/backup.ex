@@ -9,7 +9,7 @@ defmodule PerimetrCloud.Backup do
   Format 1 is the one of the Python version; copies restore in both directions.
   """
   import PerimetrCloud.Refused, only: [need!: 2]
-  alias PerimetrCloud.{Files, Outside, Postgres, Refused}
+  alias PerimetrCloud.{Files, Outside, Postgres, Refused, Thinning}
 
   @format 1
   @segment 16 * 1024 * 1024
@@ -24,7 +24,11 @@ defmodule PerimetrCloud.Backup do
   @empty ~w(pg_wal pg_replslot pg_dynshmem pg_notify pg_serial pg_snapshots pg_stat_tmp pg_subtrans)
   @leave ~w(postmaster.pid postmaster.opts backup_label tablespace_map)
 
-  @doc "What the nightly timer does: a copy, the oldest ones removed, one more outside the server."
+  @doc """
+  What the nightly timer does: a copy, the oldest ones removed, one more outside the server.
+  Only after all of that the service may remove old versions, and not after a copy that
+  somebody has asked for (`asked`).
+  """
   def scheduled(cfg) do
     cfg = Map.new(cfg, fn {k, v} -> {to_string(k), v} end)
     state = Path.join(cfg["home"], "state")
@@ -37,6 +41,7 @@ defmodule PerimetrCloud.Backup do
       IO.puts("Copy ready: " <> done)
       prune(cfg["copies"], cfg["keep"])
       if cfg["outside"], do: Outside.send(cfg, Path.basename(done))
+      unless cfg["asked"], do: Thinning.copied(cfg["home"], done)
       :ok
     end
   end

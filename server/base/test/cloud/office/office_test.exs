@@ -40,6 +40,9 @@ defmodule PerimetrCloud.OfficeTest do
         [{_, :socket}] ->
           WebSockAdapter.upgrade(conn, __MODULE__.Echo, test, [])
 
+        [{_, :engine}] ->
+          WebSockAdapter.upgrade(conn, PerimetrCloud.OfficeTest.Talk, test, [])
+
         [{_, answer}] when is_function(answer) ->
           answer.(conn, body)
 
@@ -73,6 +76,24 @@ defmodule PerimetrCloud.OfficeTest do
 
       def terminate(_, test), do: send(test, {:socket_closed, self()})
     end
+  end
+
+  defmodule Talk do
+    @moduledoc "The engine as `Line` knows it: a first packet, and then what the test says."
+    @open ~s(0{"sid":"engine","upgrades":[],"pingInterval":25000,"pingTimeout":20000})
+    def init(test) do
+      send(test, {:socket, self()})
+      {:push, {:text, @open}, test}
+    end
+
+    def handle_in({data, _}, test) do
+      send(test, {:said, self(), data})
+      {:ok, test}
+    end
+
+    def handle_info({:push, frames}, test), do: {:push, frames, test}
+    def handle_info(_, test), do: {:ok, test}
+    def terminate(_, test), do: send(test, {:socket_closed, self()})
   end
 
   setup_all do
@@ -251,11 +272,12 @@ defmodule PerimetrCloud.OfficeTest do
     do: request(ctx, "POST", "/start", headers || [{"Origin", ctx.site}], "cap=" <> cap)
 
   defp open(ctx, user, opts \\ []) do
-    cap = Drive.grant(ctx.drive, "f1", user, opts)
+    {file, opts} = Keyword.pop(opts, :file, "f1")
+    cap = Drive.grant(ctx.drive, file, user, opts)
     page = launch(ctx, cap)
     assert page.status == 200
     [cookie] = header(page, "set-cookie")
-    ["__Host-PerimetrDocs=" <> sid | _] = String.split(cookie, ";")
+    [_, name, sid] = Regex.run(~r/\A__Host-PerimetrDocs-([0-9a-f]{16})=([^;]+);/, cookie)
     [_, json] = Regex.run(~r/const config=(\{.*?\}),handover=/s, page.body)
     config = json |> String.replace("\\u003c", "<") |> Jason.decode!()
 
@@ -265,7 +287,7 @@ defmodule PerimetrCloud.OfficeTest do
       page: page,
       config: config,
       key: config["document"]["key"],
-      cookie: [{"Cookie", "__Host-PerimetrDocs=" <> sid}]
+      cookie: [{"Cookie", "__Host-PerimetrDocs-#{name}=#{sid}"}, {"X-Page", name}]
     }
   end
 
@@ -283,7 +305,7 @@ defmodule PerimetrCloud.OfficeTest do
     refute is_map_key(p.config, "picture")
 
     assert header(p.page, "set-cookie") == [
-             "__Host-PerimetrDocs=#{p.sid}; Secure; HttpOnly; SameSite=Strict; Path=/"
+             "__Host-PerimetrDocs-#{named(p.page)}=#{p.sid}; Secure; HttpOnly; SameSite=Strict; Path=/"
            ]
 
     assert header(p.page, "cache-control") == ["private, no-store"]
@@ -771,8 +793,8 @@ defmodule PerimetrCloud.OfficeTest do
   test "another document, another site and lost rights reach nothing", ctx do
     up(ctx)
     p = open(ctx, "7")
-    path = "/doc/#{p.key}/c/?transport=polling"
-    put(ctx, "/doc/#{p.key}/c/", {200, [], "ok"})
+    p = entered(ctx, p, :poll)
+    path = poll_path(p) <> "&sid=" <> p.id
     own = [{"Origin", ctx.origin} | p.cookie]
     assert request(ctx, "POST", path, own, "x").status == 200
     flush()
@@ -786,7 +808,7 @@ defmodule PerimetrCloud.OfficeTest do
              path,
              [
                {"Origin", ctx.origin},
-               {"Cookie", "__Host-PerimetrDocs=" <> String.duplicate("a", 48)}
+               {"Cookie", "__Host-PerimetrDocs-0=" <> String.duplicate("a", 48)}
              ],
              "x"
            ).status == 403
@@ -798,13 +820,10 @@ defmodule PerimetrCloud.OfficeTest do
 
   test "edits sent without a WebSocket count as edits", ctx do
     up(ctx)
-    p = open(ctx, "7")
-    path = "/doc/#{p.key}/c/"
-    put(ctx, path, {200, [], "ok"})
-    own = [{"Origin", ctx.origin} | p.cookie]
-    request(ctx, "POST", path, own, ~s(42["message",{"type":"cursor"}]))
+    p = entered(ctx, open(ctx, "7"), :poll)
+    send_all(p, [%{type: "cursor"}])
     assert state(ctx, p) == "live"
-    request(ctx, "POST", path, own, ~s(42["message",{"type":"saveChanges"}]))
+    send_all(p, [%{type: "cursor"}, %{type: "saveChanges"}])
     assert state(ctx, p) == "saving"
   end
 
@@ -843,6 +862,37 @@ defmodule PerimetrCloud.OfficeTest do
     assert state(ctx, p) == "denied"
   end
 
+  test "a page whose editor is dead gets the document again, and only that page", ctx do
+    up(ctx)
+    p = open(ctx, "7")
+    own = @same ++ [{"Origin", ctx.origin} | p.cookie]
+    path = "/session-again"
+    assert request(ctx, "POST", path, [{"Origin", ctx.origin} | p.cookie], "").status == 403
+    assert request(ctx, "POST", path, @same ++ p.cookie, "").status == 403
+    assert request(ctx, "POST", path, own, "x").status == 403
+    assert get(ctx, path, own).status == 403
+    assert request(ctx, "POST", path, @same ++ [{"Origin", ctx.origin}], "").status == 403
+    assert state(ctx, p) == "live"
+
+    answer = request(ctx, "POST", path, own, "")
+    assert answer.status == 200
+    assert header(answer, "cache-control") == ["private, no-store"]
+    assert [cookie] = header(answer, "set-cookie")
+
+    assert cookie =~
+             ~r/\A__Host-PerimetrDocs-[0-9a-f]{16}=[^;]+; Secure; HttpOnly; SameSite=Strict; Path=\/\z/
+
+    assert %{"config" => config} = Jason.decode!(answer.body)
+    refute config["document"]["key"] == p.key
+    assert config["token"]
+    # The first session is over.
+    assert state(ctx, p) == "denied"
+    assert request(ctx, "POST", path, own, "").status == 403
+    [pair | _] = String.split(cookie, ";")
+    assert state(ctx, %{cookie: [{"Cookie", pair}]}) == "live"
+    assert length(Drive.live(ctx.drive)) == 1
+  end
+
   test "the page says goodbye only after a confirmed save", _ do
     page = File.read!("lib/perimetr_cloud/office/page.html")
     assert length(String.split(page, "words.saved")) == 2
@@ -864,13 +914,13 @@ defmodule PerimetrCloud.OfficeTest do
     config = &%{editorConfig: %{lang: &1}}
 
     for {lang, _} <- PerimetrBase.Locale.languages(), outside <- [false, true] do
-      {html, _} = Page.render(config.(lang), "/back", outside)
+      {html, _} = Page.render(config.(lang), "0a", "/back", outside)
       assert html =~ ~s(<html lang="#{lang}" dir="#{if lang == "ar", do: "rtl", else: "ltr"}">)
       refute html =~ "@@"
       if lang != "ru", do: refute(html =~ ~r/\p{Cyrillic}/u)
     end
 
-    {html, _} = Page.render(config.("ru"), "/", true)
+    {html, _} = Page.render(config.("ru"), "0a", "/", true)
     assert html =~ "← Файлы" and html =~ "она у сотрудников" and html =~ "доступ забрали"
     refute html =~ "← Диск"
   end
@@ -927,8 +977,9 @@ defmodule PerimetrCloud.OfficeTest do
     assert_receive {:made, first, a}, 5_000
     key = a.json["config"]["document"]["key"]
     put(ctx, "/doc/#{key}/c/", :socket)
-    ["__Host-PerimetrDocs=" <> sid | rest] = header(a, "set-cookie") |> hd() |> String.split(";")
-    new = %{first | key: key, sid: sid, cookie: [{"Cookie", "__Host-PerimetrDocs=" <> sid}]}
+    [cookie | rest] = header(a, "set-cookie") |> hd() |> String.split(";")
+    [_, sid] = String.split(cookie, "=")
+    new = %{first | key: key, sid: sid, cookie: [{"Cookie", cookie} | tl(first.cookie)]}
     ws = socket(ctx, new)
     assert hear(ws) == {:text, "first"}
     assert_receive {:made, _, b}, 20_000
@@ -1043,8 +1094,8 @@ defmodule PerimetrCloud.OfficeTest do
 
   ## WebSocket
 
-  defp socket(ctx, p, headers \\ nil) do
-    path = "/doc/#{p.key}/c/?EIO=4&transport=websocket"
+  defp socket(ctx, p, headers \\ nil, path \\ nil) do
+    path = path || "/doc/#{p.key}/c/?EIO=4&transport=websocket" <> own_page(p)
 
     options = [
       mode: :passive,
@@ -1055,7 +1106,7 @@ defmodule PerimetrCloud.OfficeTest do
     {:ok, conn} =
       Mint.HTTP.connect(:https, {127, 0, 0, 1}, ctx.port, options ++ [hostname: @host])
 
-    headers = headers || [{"origin", ctx.origin}, {"cookie", "__Host-PerimetrDocs=" <> p.sid}]
+    headers = headers || [{"origin", ctx.origin} | p.cookie]
     {:ok, conn, ref} = Mint.WebSocket.upgrade(:wss, conn, path, headers)
     {conn, parts} = until(conn, [], &Enum.any?(&1, fn part -> match?({:done, _}, part) end))
 
@@ -1075,7 +1126,10 @@ defmodule PerimetrCloud.OfficeTest do
       refute List.keymember?(headers, "sec-websocket-extensions", 0)
       {:ok, conn, ws} = Mint.WebSocket.new(conn, ref, status, headers)
       first = for {:data, _, d} <- parts, into: "", do: d
-      {:ok, pid} = Agent.start_link(fn -> %{conn: conn, ref: ref, ws: ws, data: first} end)
+
+      {:ok, pid} =
+        Agent.start_link(fn -> %{conn: conn, ref: ref, ws: ws, data: first, more: []} end)
+
       pid
     else
       status
@@ -1099,11 +1153,12 @@ defmodule PerimetrCloud.OfficeTest do
   # The next frame, or `:closed`.
   defp hear(pid), do: Agent.get_and_update(pid, &next/1)
 
+  defp next(%{more: [frame | more]} = s), do: {frame, %{s | more: more}}
+
   defp next(s) do
     case Mint.WebSocket.decode(s.ws, s.data) do
-      {:ok, ws, [frame | rest]} ->
-        [] = rest
-        {frame, %{s | ws: ws, data: ""}}
+      {:ok, ws, [frame | more]} ->
+        {frame, %{s | ws: ws, data: "", more: more}}
 
       {:ok, ws, []} ->
         case Mint.WebSocket.recv(s.conn, 0, 3000) do
@@ -1316,23 +1371,21 @@ defmodule PerimetrCloud.OfficeTest do
   test "service messages leave the state of the page alone, on both ways", ctx do
     up(ctx)
     p = connected(ctx, "7")
-    count = length(service())
+    # The answers to the pings are ours.
+    count = Enum.count(service(), &(&1 != "3"))
 
     for text <- service(), do: say(p.ws, {:text, text})
     for _ <- 1..count, do: assert_receive({:frame, :text, _}, 3000)
     assert state(ctx, p) == "live"
 
-    path = "/doc/#{p.key}/c/"
-    put(ctx, path, {200, [], "ok"})
-    own = [{"Origin", ctx.origin} | p.cookie]
-    assert request(ctx, "POST", path, own, Enum.join(service(), "\x1e")).status == 200
-    assert state(ctx, p) == "live"
+    q = entered(ctx, open(ctx, "8"), :poll)
+    say_all(q, service())
+    assert state(ctx, q) == "live"
 
     # One edit among them is enough.
     hidden = ~s(42["message",{"changes":"[]","type" : "saveChanges"}])
-    body = Enum.join(service() ++ [hidden, "3"], "\x1e")
-    assert request(ctx, "POST", path, own, body).status == 200
-    assert state(ctx, p) == "saving"
+    say_all(q, service() ++ [hidden, "3"])
+    assert state(ctx, q) == "saving"
   end
 
   test "a binary message is no service message", ctx do
@@ -1347,7 +1400,7 @@ defmodule PerimetrCloud.OfficeTest do
     up(ctx)
     p = open(ctx, "7")
     put(ctx, "/doc/#{p.key}/c/", :socket)
-    cookie = {"cookie", "__Host-PerimetrDocs=" <> p.sid}
+    cookie = {"cookie", "__Host-PerimetrDocs-0=" <> p.sid}
 
     for headers <- [
           [cookie],
@@ -1373,6 +1426,621 @@ defmodule PerimetrCloud.OfficeTest do
     say(q.ws, :close)
     assert_receive {:socket_closed, _}, 3000
     assert_receive {:socket_closed, _}, 3000
+  end
+
+  ## A lost connection
+
+  # A page whose editor is in the document, with a WebSocket or, as `:poll`, without.
+  # `read` is the number of messages that it has got from the engine.
+  defp entered(ctx, p, way \\ :ws) do
+    put(ctx, "/doc/#{p.key}/c/", :engine)
+    p = connect(ctx, p, way)
+    assert_receive {:socket, engine}, 3_000
+    p = Map.merge(p, %{engine: engine, read: 0})
+    say_all(p, ["40" <> Jason.encode!(%{token: "t", seen: 0})])
+    assert_receive {:said, ^engine, "40" <> _}, 3_000
+    push(p, ~s(40{"sid":"x"}))
+    assert hear_all(p, 1) == [~s(40{"sid":"x"})]
+    send_all(p, [%{type: "auth", mode: "edit", permissions: %{edit: true}}])
+    assert_receive {:said, ^engine, ~s(42["message",{"type":"auth") <> _}, 3_000
+    message(p, auth("S" <> p.key))
+    assert [%{"type" => "auth"}] = hear_all(p, 1)
+    %{p | read: 1}
+  end
+
+  defp auth(session) do
+    person = &%{id: &1 <> "1", idOriginal: &1, username: &1, view: false}
+
+    %{
+      type: "auth",
+      result: 1,
+      sessionId: session,
+      indexUser: 1,
+      participants: [person.("me"), person.("other")],
+      messages: [%{message: "hi"}],
+      locks: %{a: %{user: "me1"}},
+      jwt: "secret"
+    }
+  end
+
+  defp connect(ctx, p, :ws) do
+    ws = socket(ctx, p)
+    assert {:text, "0" <> _} = hear(ws)
+    Map.merge(p, %{way: :ws, ws: ws, ctx: ctx})
+  end
+
+  defp connect(ctx, p, :poll) do
+    %{status: 200, body: "0" <> json} = get(ctx, poll_path(p), p.cookie)
+
+    assert %{"sid" => id, "upgrades" => ["websocket"], "pingInterval" => 25_000} =
+             Jason.decode!(json)
+
+    # Of two equal names a browser takes the last one, `Jason` the first.
+    for name <- ~w(sid upgrades), do: assert(length(String.split(json, ~s("#{name}":))) == 2)
+
+    Map.merge(p, %{way: :poll, id: id, ctx: ctx})
+  end
+
+  defp poll_path(p), do: "/doc/#{p.key}/c/?EIO=4&transport=polling" <> own_page(p)
+  defp own_page(p), do: if(p[:name], do: "&page=" <> p.name, else: "")
+
+  # As the editor writes them: the type comes first.
+  defp text(%{type: type} = fields) do
+    "{" <> rest = Jason.encode!(Map.delete(fields, :type))
+    rest = if rest == "}", do: rest, else: "," <> rest
+    ~s(42["message",{"type":"#{type}") <> rest <> "]"
+  end
+
+  defp push(p, text), do: send(p.engine, {:push, {:text, text}})
+  defp message(p, fields), do: push(p, text(fields))
+  defp send_all(p, list), do: say_all(p, Enum.map(list, &text/1))
+  defp say_all(%{way: :ws} = p, list), do: for(text <- list, do: say(p.ws, {:text, text}))
+
+  defp say_all(%{way: :poll} = p, list) do
+    own = [{"Origin", p.ctx.origin} | p.cookie]
+    path = poll_path(p) <> "&sid=" <> p.id
+    assert %{status: 200, body: "ok"} = request(p.ctx, "POST", path, own, Enum.join(list, "\x1e"))
+  end
+
+  # The next messages, decoded.
+  defp hear_all(p, count), do: p |> texts(count) |> Enum.map(&decoded/1)
+  defp texts(_, 0), do: []
+
+  defp texts(%{way: :ws} = p, count) do
+    case hear(p.ws) do
+      {:text, text} -> [text | texts(p, count - 1)]
+      other -> [other]
+    end
+  end
+
+  # One answer may have more than what was asked for.
+  defp texts(%{way: :poll} = p, count) do
+    case Process.get({:texts, p.id}, []) do
+      [text | rest] ->
+        Process.put({:texts, p.id}, rest)
+        [text | texts(p, count - 1)]
+
+      [] ->
+        answer = get(p.ctx, poll_path(p) <> "&sid=" <> p.id, p.cookie)
+        Process.put({:texts, p.id}, String.split(answer.body, "\x1e"))
+        if answer.status == 200, do: texts(p, count), else: [answer.status]
+    end
+  end
+
+  defp decoded(~s(42["message") <> _ = text) do
+    "42" <> json = text
+    json |> Jason.decode!() |> List.last()
+  end
+
+  defp decoded(text), do: text
+
+  # The line goes dead, without a word from the browser.
+  defp cut(%{way: :ws} = p) do
+    Agent.update(p.ws, fn s ->
+      :ssl.close(s.conn.socket)
+      s
+    end)
+
+    wait_for(fn -> match?([_], keepers(p)) end)
+  end
+
+  defp cut(p), do: p
+
+  defp keepers(p) do
+    for {_, pid, _, [PerimetrCloud.Office.Keeper]} <-
+          DynamicSupervisor.which_children(PerimetrCloud.Office.RoomSupervisor),
+        pid in PerimetrCloud.Office.Line.holders(p.sid),
+        do: pid
+  end
+
+  # The same page connects once more and is let in with its old session.
+  defp back(ctx, p, way, seen \\ nil) do
+    p = connect(ctx, p, way)
+    say_all(p, ["40" <> Jason.encode!(%{token: "t", seen: seen || p.read})])
+    assert [~s(40{"sid":) <> _] = hear_all(p, 1)
+    ask = %{type: "auth", sessionId: "S" <> p.key, mode: "edit", permissions: %{edit: true}}
+    send_all(p, [ask])
+    assert [%{"type" => "auth"} = auth] = hear_all(p, 1)
+    Map.merge(p, %{auth: auth, read: p.read + 1})
+  end
+
+  defp edit(n),
+    do: %{type: "saveChanges", changes: [n], syncChangesIndex: n, endSaveChanges: true}
+
+  defp receipt(n), do: %{type: "unSaveLock", index: n, time: 1, syncChangesIndex: n}
+
+  # What a browser keeps of these answers, and sends with every request of each page.
+  defp jar(answers) do
+    for(answer <- answers, cookie <- header(answer, "set-cookie"), do: cookie)
+    |> Enum.reduce(%{}, fn cookie, all ->
+      [pair | rest] = String.split(cookie, "; ")
+      [name, value] = String.split(pair, "=")
+      if "Max-Age=0" in rest, do: Map.delete(all, name), else: Map.put(all, name, value)
+    end)
+  end
+
+  defp sent(jar), do: [{"Cookie", Enum.map_join(jar, "; ", fn {k, v} -> k <> "=" <> v end)}]
+
+  defp named(page) do
+    case Regex.run(~r/const page='([0-9a-f]+)'/, page.body) do
+      [_, name] -> name
+      _ -> nil
+    end
+  end
+
+  for way <- [:ws, :poll] do
+    test "two documents of one browser each keep their own connection: #{way}", ctx do
+      up(ctx)
+      Drive.file(ctx.drive, "f2", "Второй.docx", docx("second"))
+      # The third is the first document once more, to read it.
+      pages =
+        for {file, opts} <- [{"f1", []}, {"f2", []}, {"f1", [edit: false]}],
+            do: open(ctx, "7", [file: file] ++ opts)
+
+      jar = jar(Enum.map(pages, & &1.page))
+      [p, q, r] = for p <- pages, do: Map.merge(p, %{cookie: sent(jar), name: named(p.page)})
+      ask = fn p -> get(ctx, "/session-state", @same ++ [{"X-Page", p.name} | p.cookie]) end
+
+      [p, q] = for p <- [p, q], do: entered(ctx, p, unquote(way))
+      for p <- [p, q, r], do: assert(ask.(p).body == "live")
+      # The files of the engine for both.
+      for p <- [p, q] do
+        path = "/cache/files/data/#{p.key}/Editor.bin/Editor.bin"
+        put(ctx, path, {200, [], p.key})
+        assert get(ctx, path, p.cookie).body == p.key
+      end
+
+      cut(p)
+      message(p, edit(1))
+      p = back(ctx, p, unquote(way))
+      assert [%{"changes" => [1]}] = hear_all(p, 1)
+      cut(q)
+      q = back(ctx, q, unquote(way))
+
+      # One of them is closed, and that is the end of this one only.
+      Drive.revoke(ctx.drive, p.cap)
+      wait_for(fn -> ask.(p).body == "denied" end)
+      for p <- [q, r], do: assert(ask.(p).body == "live")
+      message(q, edit(2))
+      assert [%{"changes" => [2]}] = hear_all(q, 1)
+    end
+  end
+
+  test "the next page takes the cookies of sessions away that are over, and no others", ctx do
+    up(ctx)
+    p = open(ctx, "7")
+    over = %{"__Host-PerimetrDocs-0b" => String.duplicate("a", 48), "other" => "b"}
+    jar = Map.merge(jar([p.page]), over)
+    cap = Drive.grant(ctx.drive, "f1", "8", edit: false)
+    page = launch(ctx, cap, [{"Origin", ctx.site} | sent(jar)])
+    assert page.status == 200
+    gone = "__Host-PerimetrDocs-0b=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+    assert [_, _] = cookies = header(page, "set-cookie")
+    assert gone in cookies
+    later = sent(Map.merge(jar([p.page, page]), %{"other" => "b"}))
+    ask = fn headers -> get(ctx, "/session-state", headers ++ later) end
+    assert ask.(@same ++ [{"X-Page", named(p.page)}]).body == "live"
+    assert ask.(@same ++ [{"X-Page", named(page)}]).body == "live"
+    # A page whose session is gone still learns that it is over.
+    assert ask.(@same ++ [{"X-Page", "0b"}]).body == "denied"
+    # Without a proper name nobody knows which of the two is meant.
+    for name <- ["x", "../0b", String.duplicate("a", 33)],
+        do: assert(ask.(@same ++ [{"X-Page", name}]).status == 403)
+
+    assert ask.([{"X-Page", "0b"}]).status == 403
+  end
+
+  for {first, second} <- [ws: :ws, poll: :poll, ws: :poll, poll: :ws] do
+    test "who lost the connection goes on where they were: #{first}, then #{second}", ctx do
+      up(ctx)
+      p = entered(ctx, open(ctx, "7"), unquote(first))
+      %{engine: engine} = p
+      message(p, edit(1))
+      assert [%{"changes" => [1]}] = hear_all(p, 1)
+      # Sent, but the page has not read it, and the next ones come when it is away.
+      message(p, edit(2))
+      cut(p)
+      message(p, %{type: "cursor", messages: []})
+      message(p, edit(3))
+      push(p, "2")
+      assert_receive {:said, ^engine, "3"}, 3_000
+
+      p = back(ctx, %{p | read: 2}, unquote(second))
+      assert p.auth["sessionId"] == "S" <> p.key
+      assert Enum.map(p.auth["participants"], & &1["id"]) == ["me1", "other1"]
+      # The chat and the key are not repeated, and about the locks the engine is asked.
+      for name <- ~w(messages jwt locks), do: refute(is_map_key(p.auth, name))
+      assert_receive {:said, ^engine, ~s(42["message",{"type":"getLock","block":[]}])}, 3_000
+      assert [%{"changes" => [2]}, %{"changes" => [3]}] = hear_all(p, 2)
+
+      # From here on everything passes as before, on the same connection to the engine.
+      send_all(p, [%{type: "isSaveLock", syncChangesIndex: 3}, edit(4)])
+      assert_receive {:said, ^engine, ~s(42["message",{"type":"isSaveLock") <> _}, 3_000
+      assert_receive {:said, ^engine, ~s(42["message",{"type":"saveChanges") <> _}, 3_000
+      message(p, receipt(4))
+      assert [%{"type" => "unSaveLock"}] = hear_all(p, 1)
+      refute_received {:socket, _}
+      refute_received {:socket_closed, _}
+    end
+  end
+
+  defp resave(n), do: Map.merge(edit(n), %{reSave: 2})
+  # Its order in the message of the editor.
+  defp resaved(n),
+    do: String.replace_suffix(text(Map.delete(resave(n), :reSave)), "}]", ~s(,"reSave":2}]))
+
+  for way <- [:ws, :poll] do
+    test "only the editor with the same session of the engine returns to a line: #{way}", ctx do
+      up(ctx)
+
+      for {asked, n} <- Enum.with_index([%{sessionId: "Sother"}, %{sessionId: nil}, %{}]) do
+        file = "own#{n}"
+        Drive.file(ctx.drive, file, "Файл #{n}.docx", docx("start"))
+        p = entered(ctx, open(ctx, "7", file: file), unquote(way))
+        %{engine: engine} = p
+        cut(p)
+        message(p, edit(2))
+
+        p = connect(ctx, p, unquote(way))
+        say_all(p, ["40" <> Jason.encode!(%{token: "t", seen: 1})])
+        assert [~s(40{"sid":) <> _] = hear_all(p, 1)
+        send_all(p, [Map.merge(%{type: "auth", mode: "edit", permissions: %{edit: true}}, asked)])
+
+        # Nothing of what waited, and no word to the engine: this line is over.
+        assert [end_] = hear_all(p, 1)
+        assert end_ == 403 or match?({:close, _, _}, end_)
+        assert_receive {:socket_closed, ^engine}, 3_000
+        refute_received {:said, ^engine, ~s(42["message",{"type":"getLock") <> _}
+      end
+    end
+  end
+
+  # As when the browser is gone and a colleague types before that is known here.
+  defp cut_while(%{way: :ws} = p, work) do
+    [pid] = PerimetrCloud.Office.Line.holders(p.sid)
+    :ok = :sys.suspend(pid)
+    Agent.update(p.ws, &(:ssl.close(&1.conn.socket) && &1))
+    Process.sleep(100)
+    work.()
+    Process.sleep(100)
+    :ok = :sys.resume(pid)
+    wait_for(fn -> match?([_], keepers(p)) end)
+  end
+
+  test "a word of a colleague at the moment of the loss arrives, and those after it", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"))
+    %{engine: engine} = p
+    cut_while(p, fn -> message(p, edit(2)) end)
+    message(p, edit(3))
+    # The engine still gets its answers.
+    push(p, "2")
+    assert_receive {:said, ^engine, "3"}, 3_000
+
+    p = back(ctx, p, :ws)
+    assert [%{"changes" => [2]}, %{"changes" => [3]}] = hear_all(p, 2)
+    send_all(p, [%{type: "isSaveLock", syncChangesIndex: 3}])
+    assert_receive {:said, ^engine, ~s(42["message",{"type":"isSaveLock") <> _}, 3_000
+    message(p, %{type: "saveLock", saveLock: false})
+    assert [%{"type" => "saveLock", "saveLock" => false}] = hear_all(p, 1)
+    refute_received {:socket, _}
+  end
+
+  test "the end of the engine at the moment of the loss leaves nobody waiting", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"))
+    [pid] = PerimetrCloud.Office.Line.holders(p.sid)
+    :ok = :sys.suspend(pid)
+    Agent.update(p.ws, &(:ssl.close(&1.conn.socket) && &1))
+    Process.sleep(100)
+    Process.exit(p.engine, :kill)
+    Process.sleep(100)
+    :ok = :sys.resume(pid)
+    wait_for(fn -> not Process.alive?(pid) end)
+    Process.sleep(100)
+    # Not even a process that has got no line.
+    assert DynamicSupervisor.which_children(PerimetrCloud.Office.RoomSupervisor)
+           |> Enum.filter(&match?({_, _, _, [PerimetrCloud.Office.Keeper]}, &1)) == []
+  end
+
+  test "what had to wait for a browser without WebSocket goes along to its WebSocket", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"), :poll)
+    %{engine: engine} = p
+    long = &Map.put(edit(&1), :text, String.duplicate("x", 1_500_000))
+    # Nobody asks for them, so the third one has to wait.
+    for n <- 1..3, do: message(p, long.(n))
+    [keeper] = keepers(p)
+    wait_for(fn -> :sys.get_state(keeper).more != nil end)
+
+    ws = socket(ctx, p, nil, "/doc/#{p.key}/c/?EIO=4&transport=websocket&sid=#{p.id}")
+    say(ws, {:text, "2probe"})
+    assert hear(ws) == {:text, "3probe"}
+    say(ws, {:text, "5"})
+    p = Map.merge(p, %{way: :ws, ws: ws})
+    message(p, edit(4))
+    assert [[1], [2], [3], [4]] = for(%{"changes" => c} <- hear_all(p, 4), do: c)
+    send_all(p, [%{type: "cursor"}])
+    assert_receive {:said, ^engine, ~s(42["message",{"type":"cursor") <> _}, 3_000
+  end
+
+  test "edits that the engine has are not written twice", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"))
+    %{engine: engine} = p
+    send_all(p, [edit(5)])
+    assert_receive {:said, ^engine, ~s(42["message",{"type":"saveChanges") <> _}, 3_000
+    cut(p)
+    message(p, receipt(5))
+    message(p, edit(6))
+    p = back(ctx, p, :ws)
+    # Not before the receipt: it would take them for a part of its own.
+    send_all(p, [%{type: "isSaveLock", syncChangesIndex: 4}])
+    assert [%{"type" => "saveLock", "saveLock" => false}] = hear_all(p, 1)
+    say_all(p, [resaved(5)])
+    assert [%{"type" => "unSaveLock", "index" => 5}, %{"changes" => [6]}] = hear_all(p, 2)
+    send_all(p, [%{type: "cursor", cursor: "1"}])
+    assert_receive {:said, ^engine, ~s(42["message",{"type":"cursor") <> _}, 3_000
+    refute_received {:said, _, ~s(42["message",{"type":"saveChanges") <> _}
+    refute_received {:said, _, ~s(42["message",{"type":"isSaveLock") <> _}
+  end
+
+  test "a receipt that comes only after the return ends the same way", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"))
+    %{engine: engine} = p
+    send_all(p, [edit(5)])
+    assert_receive {:said, ^engine, ~s(42["message",{"type":"saveChanges") <> _}, 3_000
+    cut(p)
+    p = back(ctx, p, :ws)
+    send_all(p, [%{type: "isSaveLock", syncChangesIndex: 4}])
+    assert [%{"type" => "saveLock"}] = hear_all(p, 1)
+    say_all(p, [resaved(5)])
+    message(p, receipt(5))
+    assert [%{"type" => "unSaveLock", "index" => 5}] = hear_all(p, 1)
+    refute_received {:said, _, ~s(42["message",{"type":"saveChanges") <> _}
+  end
+
+  test "edits that never arrived are sent again and arrive", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"))
+    %{engine: engine} = p
+    message(p, %{type: "saveLock", saveLock: false})
+    assert [%{"type" => "saveLock"}] = hear_all(p, 1)
+    # The page sends them into the dead line.
+    cut(p)
+    p = back(ctx, %{p | read: 2}, :ws)
+    send_all(p, [%{type: "isSaveLock", syncChangesIndex: 4}])
+    assert_receive {:said, ^engine, ~s(42["message",{"type":"isSaveLock") <> _}, 3_000
+    say_all(p, [resaved(5)])
+    assert_receive {:said, ^engine, ~s(42["message",{"type":"saveChanges") <> _}, 3_000
+    assert state(ctx, p) == "saving"
+  end
+
+  test "a turn to save that the page never heard of is given back", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"))
+    %{engine: engine} = p
+    cut(p)
+    message(p, %{type: "saveLock", saveLock: false})
+    message(p, edit(3))
+    p = back(ctx, p, :ws)
+    assert_receive {:said, ^engine, ~s(42["message",{"type":"unSaveLock"}])}, 3_000
+    message(p, %{type: "unSaveLock", index: -1, time: -1, syncChangesIndex: -1})
+    message(p, edit(4))
+    # Neither the turn nor the answer is for the page.
+    assert [%{"changes" => [3]}, %{"changes" => [4]}] = hear_all(p, 2)
+  end
+
+  test "who came and went meanwhile is told in its order", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"))
+
+    people =
+      &%{type: "connectState", participantsTimestamp: &1, participants: &2, waitAuth: &1 == 2}
+
+    message(p, people.(1, [%{id: "me1"}]))
+    assert [%{"type" => "connectState"}] = hear_all(p, 1)
+    cut(p)
+    message(p, people.(2, [%{id: "me1"}, %{id: "new1"}]))
+    p = back(ctx, %{p | read: 2}, :ws)
+    # The editor has to see somebody come: then it lets them in.
+    assert p.auth["participants"] == [%{"id" => "me1"}]
+    assert [%{"waitAuth" => true, "participants" => [_, %{"id" => "new1"}]}] = hear_all(p, 1)
+  end
+
+  test "a second loss before the page has read anything loses nothing", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"))
+    cut(p)
+    message(p, edit(2))
+    q = back(ctx, p, :ws)
+    # It has read the answer, but not the edit after it.
+    cut(q)
+    message(p, edit(3))
+    r = back(ctx, q, :ws)
+    assert [%{"changes" => [2]}, %{"changes" => [3]}] = hear_all(r, 2)
+  end
+
+  test "a page that is back before its old connection is known to be dead takes it over", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"))
+    message(p, edit(2))
+    q = back(ctx, p, :ws)
+    assert [%{"changes" => [2]}] = hear_all(q, 1)
+    refute_received {:socket, _}
+    refute_received {:socket_closed, _}
+    assert hear_all(p, 2) |> List.last() |> elem(0) == :close
+  end
+
+  test "nobody is waited for longer than 20 seconds", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"))
+    cut(p)
+    [keeper] = keepers(p)
+    assert PerimetrCloud.Office.Line.wait() == 20_000
+    {timer, :over} = :sys.get_state(keeper).gone
+    refute_receive {:socket_closed, _}, 200
+    send(keeper, {:gone, make_ref(), :over})
+    send(keeper, {:gone, timer, :over})
+    assert_receive {:socket_closed, _}, 3_000
+    # The page starts a new connection and asks the engine itself, as before.
+    p = connect(ctx, p, :ws)
+    assert_receive {:socket, _}, 3_000
+    say_all(p, [~s(40{"token":"t","seen":1})])
+    assert_receive {:said, _, ~s(40{"token":"t","seen":1})}, 3_000
+  end
+
+  test "who leaves is not waited for", ctx do
+    up(ctx)
+    own = fn p -> @same ++ [{"Origin", ctx.origin} | p.cookie] end
+
+    # The goodbye comes before the end of the connection, or after it.
+    p = entered(ctx, open(ctx, "7", edit: false))
+    assert request(ctx, "POST", "/session-close", own.(p), "").body == "ok"
+    Agent.update(p.ws, &(:ssl.close(&1.conn.socket) && &1))
+    assert_receive {:socket_closed, _}, 3_000
+    assert keepers(p) == []
+
+    q = entered(ctx, open(ctx, "8", edit: false))
+    cut(q)
+    assert request(ctx, "POST", "/session-close", own.(q), "").body == "ok"
+    assert_receive {:socket_closed, _}, 3_000
+
+    # Who stays after all is waited for again.
+    r = entered(ctx, open(ctx, "7", edit: false))
+    assert request(ctx, "POST", "/session-close", own.(r), "").body == "ok"
+    send_all(r, [%{type: "cursor"}])
+    assert_receive {:said, _, ~s(42["message",{"type":"cursor") <> _}, 3_000
+    cut(r)
+    refute_receive {:socket_closed, _}, 200
+  end
+
+  for way <- [:ws, :poll] do
+    test "a right that is lost ends the waiting at once, and nobody returns: #{way}", ctx do
+      up(ctx)
+      p = entered(ctx, open(ctx, "7"), unquote(way))
+      cut(p)
+      message(p, edit(2))
+      refute_receive {:socket_closed, _}, 200
+      Drive.revoke(ctx.drive, p.cap)
+      # Every change of a right asks for this.
+      Rooms.recheck()
+      assert_receive {:socket_closed, _}, 3_000
+      assert keepers(p) == []
+      assert socket(ctx, p) == 403
+      assert get(ctx, poll_path(p), p.cookie).status == 403
+      refute_received {:socket, _}
+    end
+  end
+
+  test "a right that is lost at the same moment as the connection keeps nobody", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"))
+    Drive.revoke(ctx.drive, p.cap)
+    Agent.update(p.ws, &(:ssl.close(&1.conn.socket) && &1))
+    assert_receive {:socket_closed, _}, 3_000
+    wait_for(fn -> keepers(p) == [] end)
+  end
+
+  test "a page that is away gets only what it is owed, and no endless amount", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"))
+    cut(p)
+    for n <- 1..3, do: message(p, Map.put(edit(n), :text, String.duplicate("x", 1_000_000)))
+    assert_receive {:socket_closed, _}, 3_000
+
+    # A gap in what is known of a page closes with its next sign.
+    q = entered(ctx, open(ctx, "8"))
+    message(q, Map.put(edit(1), :text, String.duplicate("x", 3_000_000)))
+    assert [_] = hear_all(q, 1)
+    cut(q)
+    r = connect(ctx, q, :ws)
+    say_all(r, [~s(40{"seen":1})])
+    assert [{:close, _, _}] = hear_all(r, 1)
+    assert_receive {:socket_closed, _}, 3_000
+  end
+
+  test "a browser without WebSocket that is gone is waited for, and then not", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"), :poll)
+    [keeper] = keepers(p)
+
+    pause = fn ->
+      {timer, :pause} = :sys.get_state(keeper).gone
+      send(keeper, {:gone, timer, :pause})
+      {timer, :over} = :sys.get_state(keeper).gone
+      timer
+    end
+
+    timer = pause.()
+    message(p, edit(2))
+    assert [%{"changes" => [2]}] = hear_all(p, 1)
+    # It was there.
+    send(keeper, {:gone, timer, :over})
+    refute_receive {:socket_closed, _}, 200
+    send(keeper, {:gone, pause.(), :over})
+    assert_receive {:socket_closed, _}, 3_000
+  end
+
+  test "a browser that began without WebSocket goes on with one", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"), :poll)
+    %{engine: engine} = p
+    waiting = Task.async(fn -> hear_all(p, 1) end)
+    Process.sleep(200)
+    path = "/doc/#{p.key}/c/?EIO=4&transport=websocket&sid=#{p.id}"
+    ws = socket(ctx, p, nil, path)
+    say(ws, {:text, "2probe"})
+    assert hear(ws) == {:text, "3probe"}
+    assert Task.await(waiting) == ["6"]
+    message(p, edit(2))
+    say(ws, {:text, "5"})
+    q = %{p | way: :ws} |> Map.put(:ws, ws)
+    assert [%{"changes" => [2]}] = hear_all(q, 1)
+    send_all(q, [%{type: "cursor"}])
+    assert_receive {:said, ^engine, ~s(42["message",{"type":"cursor") <> _}, 3_000
+    refute_received {:socket, _}
+    # Somebody else's connection is out of reach.
+    assert get(ctx, poll_path(p) <> "&sid=" <> p.id, p.cookie).status == 403
+  end
+
+  test "every other way to the connection of the document is closed", ctx do
+    up(ctx)
+    p = entered(ctx, open(ctx, "7"), :poll)
+    own = [{"Origin", ctx.origin} | p.cookie]
+    flush()
+
+    for path <- [
+          "/doc/#{p.key}/c/",
+          "/doc/#{p.key}/c/?EIO=4&transport=%70olling",
+          "/doc/#{p.key}/c/?EIO=4&transport=polling&sid=other"
+        ] do
+      assert get(ctx, path, own).status == 403
+      assert request(ctx, "POST", path, own, "2").status == 403
+    end
+
+    refute_received {:engine, _, _, _, _}
   end
 
   ## What the engine asks of us
@@ -1677,7 +2345,7 @@ defmodule PerimetrCloud.OfficeTest do
       knock(port, [
         "GET /doc/#{p.key}/c/?EIO=4&transport=websocket HTTP/1.1",
         "Origin: https://docs.test",
-        "Cookie: __Host-PerimetrDocs=#{p.sid}",
+        "Cookie: __Host-PerimetrDocs-0=#{p.sid}",
         "Connection: Upgrade",
         "Upgrade: websocket",
         "Sec-WebSocket-Version: 13",
@@ -1782,28 +2450,111 @@ defmodule PerimetrCloud.OfficeTest do
     up(ctx)
     port = gate()
     p = guest(ctx)
-    path = "/doc/#{p.key}/c/"
-    put(ctx, path, {200, [], "ok"})
+    post = polled(ctx, port, p)
+    size = Places.message()
+    assert %{status: 200} = post.(size, size) |> tcp_all([]) |> answer()
+    assert_receive {:said, _, <<_::binary-size(^size)>>}, 3_000
+    # Refused by its length alone.
+    assert %{status: 403} = post.(size + 1, 0) |> tcp_all([]) |> answer()
+  end
 
-    post = fn size, sent ->
-      port
-      |> knock(
-        [
-          "POST #{path} HTTP/1.1",
-          "Origin: https://docs.test",
-          "Cookie: __Host-PerimetrDocs=#{p.sid}",
-          "Content-Length: #{size}",
-          "Connection: close"
-        ],
-        :binary.copy("x", sent)
-      )
-      |> tcp_all([])
-      |> answer()
+  test "outside the files of the editor ask for no right, and those of a document once", ctx do
+    up(ctx)
+    port = gate()
+    p = guest(ctx)
+    Drive.file(ctx.drive, "f2", "Второй.docx", docx("second"))
+    cap = Drive.grant(ctx.drive, "f2", "1000000000001", external: true)
+    {:ok, other, _} = Rooms.start(cap, true)
+    own = "/cache/files/data/#{p.key}/Editor.bin/Editor.bin"
+    put(ctx, own, {200, [], "document"})
+
+    load = fn path, sids ->
+      cookies =
+        for {sid, n} <- Enum.with_index(sids), do: "__Host-PerimetrDocs-#{n}=#{sid}"
+
+      count = fn -> for {cap, _} <- Drive.calls(ctx.drive, :check), do: cap end
+      before = count.()
+      s = knock(port, ["GET #{path} HTTP/1.1", "Cookie: " <> Enum.join(cookies, "; ")])
+      assert {:ok, "HTTP/1.1 " <> <<status::binary-3>> <> _} = :gen_tcp.recv(s, 0, 2_000)
+      {status, count.() -- before}
     end
 
-    assert post.(Places.message(), Places.message()).status == 200
-    # Refused by its length alone.
-    assert post.(Places.message() + 1, 0).status == 403
+    # A browser with a second document open must not ask several times for each of them.
+    for sids <- [[p.sid], [p.sid, other], [other, p.sid]],
+        do: assert(load.(@api, sids) == {"200", []})
+
+    assert load.(own, [p.sid]) == {"200", [p.cap]}
+    assert load.(own, [p.sid, other]) == {"200", [p.cap]}
+    assert load.(own, [other, p.sid]) == {"200", [cap, p.cap]}
+
+    Drive.revoke(ctx.drive, p.cap)
+    for sids <- [[p.sid], [p.sid, other]], do: assert({"403", _} = load.(own, sids))
+  end
+
+  test "outside the session of an employee counts for nothing, with that of a client or not",
+       ctx do
+    up(ctx)
+    port = gate()
+    Drive.file(ctx.drive, "f2", "Внутренний.docx", docx("second"))
+    p = open(ctx, "7", file: "f2")
+    client = guest(ctx)
+    own = "/cache/files/data/#{p.key}/Editor.bin/Editor.bin"
+    put(ctx, own, {200, [], "document"})
+    put(ctx, "/doc/#{p.key}/c/", :engine)
+    socket = "/doc/#{p.key}/c/?EIO=4&transport=websocket"
+    polling = "/doc/#{p.key}/c/?EIO=4&transport=polling"
+
+    upgrade = [
+      "Origin: https://docs.test",
+      "Connection: Upgrade",
+      "Upgrade: websocket",
+      "Sec-WebSocket-Version: 13",
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+    ]
+
+    same = ["Sec-Fetch-Site: same-origin", "Origin: https://docs.test", "Connection: close"]
+
+    ask = fn method, path, lines, sids ->
+      cookies = for {sid, n} <- Enum.with_index(sids), do: "__Host-PerimetrDocs-#{n}=#{sid}"
+      lines = ["#{method} #{path} HTTP/1.1", "Cookie: " <> Enum.join(cookies, "; ") | lines]
+      assert {:ok, "HTTP/1.1 " <> answer} = port |> knock(lines) |> :gen_tcp.recv(0, 3_000)
+      answer
+    end
+
+    for sids <- [[p.sid], [p.sid, client.sid], [client.sid, p.sid]] do
+      assert "403" <> _ = ask.("GET", own, same, sids)
+      assert "403" <> _ = ask.("GET", socket, upgrade, sids)
+      assert "403" <> _ = ask.("GET", polling, same, sids)
+      # Named by the page, too: it learns nothing of the document and cannot save or end it.
+      n = Enum.find_index(sids, &(&1 == p.sid))
+      named = ["X-Page: #{n}" | same]
+      assert "403" <> _ = ask.("GET", own <> "?page=#{n}", named, sids)
+      refute ask.("GET", "/session-state", named, sids) =~ "live"
+      refute ask.("POST", "/session-save", named, sids) =~ "live"
+      assert "403" <> _ = ask.("POST", "/session-again", named, sids)
+      ask.("POST", "/session-close", named, sids)
+    end
+
+    refute_received {:engine, _, _, _, _}
+    assert Rooms.auth(p.sid) == {:ok, p.key}
+    assert get(ctx, own, p.cookie).body == "document"
+    assert "200" <> _ = ask.("GET", "/session-state", same, [client.sid])
+  end
+
+  # Somebody outside whose browser has no WebSocket. Gives a function that sends so many bytes
+  # of a message that is said to have so many.
+  defp polled(ctx, port, p) do
+    put(ctx, "/doc/#{p.key}/c/", :engine)
+    path = "/doc/#{p.key}/c/?EIO=4&transport=polling"
+    own = ["Origin: https://docs.test", "Cookie: __Host-PerimetrDocs-0=#{p.sid}"]
+    first = knock(port, ["GET #{path} HTTP/1.1", "Connection: close" | own])
+    assert %{status: 200, body: "0" <> json} = first |> tcp_all([]) |> answer()
+    path = path <> "&sid=" <> Jason.decode!(json)["sid"]
+
+    fn size, sent ->
+      lines = ["POST #{path} HTTP/1.1", "Content-Length: #{size}" | own]
+      knock(port, lines, :binary.copy("x", sent))
+    end
   end
 
   test "outside nothing is read or given before the session is known", ctx do
@@ -1814,7 +2565,7 @@ defmodule PerimetrCloud.OfficeTest do
     body = :binary.copy("x", 1_500_000)
 
     strangers =
-      for cookie <- [[], ["Cookie: __Host-PerimetrDocs=#{String.duplicate("a", 32)}"]],
+      for cookie <- [[], ["Cookie: __Host-PerimetrDocs-0=#{String.duplicate("a", 32)}"]],
           path <- ["/doc/#{p.key}/c/", "/anything", "/start"],
           _ <- 1..6 do
         head = ["POST #{path} HTTP/1.1", "Origin: https://docs.test", "Content-Length: 2097152"]
@@ -1834,7 +2585,7 @@ defmodule PerimetrCloud.OfficeTest do
     assert held(before) < 5_000_000
 
     # Inside the fixed files need no session. Outside everything does.
-    for {cookie, status} <- [{[], "403"}, {["Cookie: __Host-PerimetrDocs=#{p.sid}"], "200"}] do
+    for {cookie, status} <- [{[], "403"}, {["Cookie: __Host-PerimetrDocs-0=#{p.sid}"], "200"}] do
       s = knock(port, ["GET #{@api} HTTP/1.1" | cookie])
       assert {:ok, "HTTP/1.1 " <> <<^status::binary-3>> <> _} = :gen_tcp.recv(s, 0, 2_000)
     end
@@ -1843,7 +2594,7 @@ defmodule PerimetrCloud.OfficeTest do
     s =
       knock(port, [
         "GET #{@api} HTTP/1.1",
-        "Cookie: __Host-PerimetrDocs=#{open(ctx, "7", edit: false).sid}"
+        "Cookie: __Host-PerimetrDocs-0=#{open(ctx, "7", edit: false).sid}"
       ])
 
     assert {:ok, "HTTP/1.1 403" <> _} = :gen_tcp.recv(s, 0, 2_000)
@@ -1865,7 +2616,7 @@ defmodule PerimetrCloud.OfficeTest do
       port
       |> knock([
         "#{method} #{path} HTTP/1.1",
-        "Cookie: __Host-PerimetrDocs=#{p.sid}",
+        "Cookie: __Host-PerimetrDocs-0=#{p.sid}",
         "Connection: close" | lines
       ])
       |> tcp_all([])
@@ -1887,19 +2638,9 @@ defmodule PerimetrCloud.OfficeTest do
     up(ctx)
     port = gate()
     p = guest(ctx)
-    put(ctx, "/doc/#{p.key}/c/", {200, [], "ok"})
+    post = polled(ctx, port, p)
     before = memory()
-
-    send_one = fn size ->
-      head = [
-        "POST /doc/#{p.key}/c/ HTTP/1.1",
-        "Origin: https://docs.test",
-        "Cookie: __Host-PerimetrDocs=#{p.sid}",
-        "Content-Length: #{size}"
-      ]
-
-      knock(port, head, :binary.copy("x", min(size, 1_500_000)))
-    end
+    send_one = fn size -> post.(size, min(size, 1_500_000)) end
 
     sockets = for _ <- 1..10, do: send_one.(2_000_000)
     assert held(before) < 3 * 2_097_152
@@ -1962,27 +2703,15 @@ defmodule PerimetrCloud.OfficeTest do
     up(ctx)
     port = gate()
     p = guest(ctx)
-    put(ctx, "/doc/#{p.key}/c/", {200, [], "ok"})
+    post = polled(ctx, port, p)
     size = 2_000_000
     memory()
     before = :erlang.memory(:binary)
 
     for _ <- 1..10 do
-      s =
-        knock(
-          port,
-          [
-            "POST /doc/#{p.key}/c/ HTTP/1.1",
-            "Origin: https://docs.test",
-            "Cookie: __Host-PerimetrDocs=#{p.sid}",
-            "Content-Length: #{size}"
-          ],
-          :binary.copy("x", size)
-        )
-
-      assert {:ok, "HTTP/1.1 200" <> _} = :gen_tcp.recv(s, 0, 3_000)
+      assert {:ok, "HTTP/1.1 200" <> _} = post.(size, size) |> :gen_tcp.recv(0, 3_000)
       # The engine of the tests sends all that it gets.
-      assert_receive {:engine, "POST", _, _, <<_::binary-size(^size)>>}
+      assert_receive {:said, _, <<_::binary-size(^size)>>}, 3_000
     end
 
     Process.sleep(300)
@@ -2008,7 +2737,7 @@ defmodule PerimetrCloud.OfficeTest do
     for n <- 1..30, do: put(ctx, path.(n), picture.(500_000))
 
     ask = fn n ->
-      lines = ["GET #{path.(n)} HTTP/1.1", "Cookie: __Host-PerimetrDocs=#{p.sid}"]
+      lines = ["GET #{path.(n)} HTTP/1.1", "Cookie: __Host-PerimetrDocs-0=#{p.sid}"]
       knock(port, lines, "", recbuf: 32_768)
     end
 
@@ -2060,7 +2789,7 @@ defmodule PerimetrCloud.OfficeTest do
     ask = fn ->
       knock(port, [
         "GET #{path} HTTP/1.1",
-        "Cookie: __Host-PerimetrDocs=#{p.sid}",
+        "Cookie: __Host-PerimetrDocs-0=#{p.sid}",
         "Connection: close"
       ])
     end
@@ -2110,7 +2839,7 @@ defmodule PerimetrCloud.OfficeTest do
     end)
 
     ask = fn path ->
-      lines = ["GET #{path} HTTP/1.1", "Cookie: __Host-PerimetrDocs=#{p.sid}"]
+      lines = ["GET #{path} HTTP/1.1", "Cookie: __Host-PerimetrDocs-0=#{p.sid}"]
       s = knock(port, lines, "", recbuf: 32_768)
       {:ok, answer} = :gen_tcp.recv(s, 0, 5_000)
       :gen_tcp.close(s)

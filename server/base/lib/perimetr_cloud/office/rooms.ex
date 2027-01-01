@@ -105,12 +105,40 @@ defmodule PerimetrCloud.Office.Rooms do
     ArgumentError -> nil
   end
 
+  @doc "Whether this is the session of an employee."
+  def employee?(sid), do: known?(sid) and outsider(sid) == nil
+
+  @doc "Whether there is such a session."
+  def known?(sid) do
+    Registry.lookup(@registry, {:session, sid}) != []
+  rescue
+    ArgumentError -> false
+  end
+
+  @doc "Whether this file is open in the editor, or was just now."
+  def open?(file) do
+    Registry.lookup(@registry, {:file, file}) != []
+  rescue
+    # Without the editor.
+    ArgumentError -> false
+  end
+
   @doc "The records of `Pending` that open documents of this file still work with."
   def held(file) do
     case ask({:file, file}, :held) do
       held when is_list(held) -> held
       _ -> []
     end
+  end
+
+  @doc """
+  Opens the document of a page once more, whose editor never came to life: a new session and
+  its configuration, or why not.
+  """
+  def again(sid) do
+    if draining?(),
+      do: {:error, :unavailable},
+      else: ask({:session, sid}, {:again, sid}, 180_000)
   end
 
   def auth(sid), do: ask({:session, sid}, {:auth, sid})
@@ -128,7 +156,6 @@ defmodule PerimetrCloud.Office.Rooms do
       )
 
   def socket(key), do: ask({:room, key}, {:socket, key, self()})
-  def polled(key), do: ask({:room, key}, {:polled, key})
 
   @doc """
   Somebody outside may see less now, or more. Every open connection asks for its right at

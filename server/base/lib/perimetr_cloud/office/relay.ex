@@ -1,11 +1,11 @@
 defmodule PerimetrCloud.Office.Relay do
   @moduledoc """
-  A WebSocket between a browser and the engine. Every message in either
+  The WebSocket of a browser. Its `Line` leads to the engine. Every message in either
   direction needs the rights of its session at that moment.
   """
   @behaviour WebSock
   alias PerimetrCloud.External.Places
-  alias PerimetrCloud.Office.{Link, Rooms}
+  alias PerimetrCloud.Office.{Keeper, Line, Rooms}
 
   @watch 15_000
   @silence 150_000
@@ -37,171 +37,146 @@ defmodule PerimetrCloud.Office.Relay do
   end
 
   @impl true
-  def init(%{key: key} = state) do
+  def init(args) do
     Process.flag(:sensitive, true)
+    Process.send_after(self(), :watch, @watch)
+    state = Map.put(args, :line, nil)
+    # A browser that began without WebSocket tries this one first, see `handle_in/2`.
+    if args[:upgrade], do: {:ok, state}, else: begin(Line.claim(args.sid), state)
+  end
 
-    with {:ok, engine} <- connect(state) do
-      Rooms.socket(key)
-      Registry.register(PerimetrCloud.Office.Registry, {:relay, self()}, nil)
-      Process.send_after(self(), :watch, @watch)
-      state = Map.merge(state, engine)
-      from_engine(state.first, Map.delete(state, :first))
+  defp begin({:ok, _, line}, state) do
+    line = Line.away(line)
+    Line.own(line)
+    {:push, {:text, line.open}, %{state | line: line}}
+  end
+
+  defp begin(:none, state) do
+    with {:ok, frames, line} <- Line.connect(state) do
+      Line.own(line)
+      result({:ok, frames, line}, state)
     else
       _ -> {:stop, :normal, state}
     end
   end
 
-  # Waits for the engine's answer first, so nothing has to be held back.
-  defp connect(%{engine: engine, path: path, headers: headers}) do
-    options = [
-      mode: :passive,
-      protocols: [:http1],
-      transport_opts: [timeout: 10_000, send_timeout: 30_000]
-    ]
-
-    with {:ok, conn} <- Link.connect(engine.socket, options),
-         {:ok, conn, ref} <- Mint.WebSocket.upgrade(:ws, conn, path, headers),
-         {:ok, conn, status, answer, first} <- answer(conn, ref, nil, []),
-         {:ok, conn, ws} <- Mint.WebSocket.new(conn, ref, status, answer),
-         {:ok, conn} <- Mint.HTTP.set_mode(conn, :active) do
-      {:ok, %{conn: conn, ref: ref, ws: ws, first: first}}
-    else
-      _ -> :error
-    end
-  end
-
-  defp answer(conn, ref, status, headers) do
-    with {:ok, conn, parts} <- Mint.HTTP.recv(conn, 0, 10_000) do
-      status =
-        Enum.find_value(parts, status, &with({:status, ^ref, s} <- &1, do: s, else: (_ -> nil)))
-
-      headers =
-        Enum.find_value(parts, headers, &with({:headers, ^ref, h} <- &1, do: h, else: (_ -> nil)))
-
-      if Enum.any?(parts, &match?({:done, ^ref}, &1)),
-        do: {:ok, conn, status, headers, for({:data, ^ref, data} <- parts, do: data)},
-        else: answer(conn, ref, status, headers)
-    end
-  end
-
   @impl true
+  def handle_in({"2probe", _}, %{line: nil, upgrade: id} = state) do
+    if Keeper.probe(state.sid, id),
+      do: {:push, {:text, "3probe"}, state},
+      else: refuse(state)
+  end
+
+  def handle_in({"5", _}, %{line: nil, upgrade: id} = state) do
+    with {:ok, frames, line} <- Line.claim(state.sid, {:upgrade, id}) do
+      Line.own(line)
+      result({:ok, frames, line}, state)
+    else
+      _ -> refuse(state)
+    end
+  end
+
+  def handle_in(_, %{line: nil} = state), do: refuse(state)
+
   def handle_in({data, opcode: kind}, state) do
-    cond do
-      not allowed?(state) -> refuse(state)
-      # Before the engine can answer: an editor without unsent edits then proves
-      # that the change is known here.
-      (kind == :binary or change?(data)) and not Rooms.changed(state.sid) -> refuse(state)
-      true -> to_engine({kind, data}, state, [])
-    end
+    if Line.allowed?(state),
+      do: state.line |> Line.from_browser({kind, data}) |> result(state),
+      else: refuse(state)
   end
-
-  @doc """
-  Whether a message to the engine may carry an edit: everything but what is known to carry
-  none. Whose edits are still unsaved decides whose name the document is saved under, so
-  another spelling of the same message must not hide one.
-  """
-  def change?(packet) when packet in @control, do: false
-  def change?(packet) when byte_size(packet) > @read, do: true
-
-  def change?("4" <> <<kind, json::binary>>) when kind in ~c"02" do
-    case {kind, Jason.decode(json, objects: :ordered_objects)} do
-      {?2, {:ok, ["message", data]}} -> not service?(data)
-      # The first message may come with the connection.
-      {?0, {:ok, %Jason.OrderedObject{} = auth}} -> not Enum.all?(all(auth, "data"), &service?/1)
-      _ -> true
-    end
-  end
-
-  def change?(_), do: true
-
-  @doc "The same for a request without a WebSocket, which may carry several messages."
-  def changes?(body),
-    do: byte_size(body) > @read or body |> String.split("\x1e") |> Enum.any?(&change?/1)
-
-  defp service?(%Jason.OrderedObject{} = data) do
-    case all(data, "type") do
-      # With an index it takes back edits that the engine has already.
-      ["unLockDocument"] -> Enum.all?(all(data, "deleteIndex"), &(&1 in [nil, -1]))
-      [type] -> type in @service
-      _ -> false
-    end
-  end
-
-  defp service?(_), do: false
-
-  # Readers of JSON differ in which of two equal names counts.
-  defp all(%{values: values}, name), do: for({^name, value} <- values, do: value)
 
   @impl true
   def handle_info(:watch, state) do
     Process.send_after(self(), :watch, @watch)
-    if allowed?(state), do: {:ok, state}, else: refuse(state)
+
+    cond do
+      not Line.allowed?(state) -> refuse(state)
+      state.line == nil or not Line.silent?(state.line) -> {:ok, state}
+      true -> {:stop, :normal, lost(state)}
+    end
   end
 
-  def handle_info(:check, state), do: if(allowed?(state), do: {:ok, state}, else: refuse(state))
+  def handle_info(:check, state),
+    do: if(Line.allowed?(state), do: {:ok, state}, else: refuse(state))
+
   # The same page has two newer connections.
   def handle_info(:replaced, state), do: refuse(state)
+  def handle_info(:goodbye, %{line: nil} = state), do: {:ok, state}
+  def handle_info(:goodbye, state), do: {:ok, put_in(state.line.left, true)}
 
-  def handle_info(message, %{ref: ref} = state) do
-    case Mint.WebSocket.stream(state.conn, message) do
-      {:ok, conn, parts} ->
-        data = for {:data, ^ref, data} <- parts, do: data
-        from_engine(data, %{state | conn: conn})
+  # The page has a new connection, and this one just does not know yet that it has ended.
+  def handle_info({:give, pid, ref, why}, state) do
+    with %{} = line <- state.line,
+         true <- why == :return and Line.returnable?(line),
+         :given <- Line.give(line, pid, ref) do
+      {:stop, :normal, %{state | line: nil}}
+    else
+      :kept ->
+        {:ok, state}
 
-      {:error, conn, _, _} ->
-        {:stop, :normal, %{state | conn: conn}}
-
-      :unknown ->
+      _ ->
+        Line.keep(pid, ref)
         {:ok, state}
     end
   end
 
+  def handle_info(_, %{line: nil} = state), do: {:ok, state}
+
+  def handle_info(message, state) do
+    case Line.from_engine(state.line, message) do
+      :unknown ->
+        {:ok, state}
+
+      {_, [_ | _], line} = answer ->
+        if(Line.allowed?(state), do: result(answer, state), else: refuse(%{state | line: line}))
+
+      answer ->
+        result(answer, state)
+    end
+  end
+
+  # Only who is cut off may return, not who is refused or whose document has ended.
   @impl true
-  def terminate(_, state) do
-    if state[:conn], do: Mint.HTTP.close(state.conn)
+  def terminate(reason, state) when reason in [:remote, :timeout] or is_tuple(reason) do
+    lost(state)
     :ok
   end
 
-  defp from_engine([], state), do: {:ok, state}
+  def terminate(_, %{line: nil}), do: :ok
+  def terminate(_, %{line: line}), do: Line.close(line)
+  def terminate(_, _), do: :ok
 
-  defp from_engine(data, state) do
-    case Mint.WebSocket.decode(state.ws, IO.iodata_to_binary(data)) do
-      {:ok, ws, frames} -> pass(frames, %{state | ws: ws})
-      {:error, ws, _} -> {:stop, :normal, %{state | ws: ws}}
-    end
+  defp lost(%{line: nil} = state), do: state
+
+  defp lost(%{line: line} = state) do
+    if line.left or not Line.returnable?(line) or not Keeper.hold(line), do: Line.close(line)
+    %{state | line: nil}
   end
 
-  defp pass(frames, state) do
-    messages = for {kind, data} when kind in [:text, :binary] <- frames, do: {kind, data}
+  defp result({:ok, [], line}, state), do: {:ok, %{state | line: line}}
 
-    cond do
-      Enum.any?(frames, &match?({:error, _}, &1)) ->
-        {:stop, :normal, state}
+  defp result({:ok, frames, line}, state),
+    do: {:push, named(frames, line.sid), %{state | line: line}}
 
-      messages != [] and not allowed?(state) ->
-        refuse(state)
+  defp result({:stop, [], line}, state), do: {:stop, :normal, %{state | line: line}}
 
-      Enum.any?(frames, &match?({:close, _, _}, &1)) ->
-        {:stop, :normal, 1000, named(messages, state), state}
+  defp result({:stop, frames, line}, state),
+    do: {:stop, :normal, 1000, named(frames, line.sid), %{state | line: line}}
 
-      ping = List.keyfind(frames, :ping, 0) ->
-        to_engine({:pong, elem(ping, 1)}, state, named(messages, state))
+  defp result(:refused, state), do: refuse(state)
 
-      true ->
-        {:push, named(messages, state), state}
-    end
-  end
+  @doc """
+  The frames as this page may show them. The engine knows nobody's name if somebody outside
+  can see the file. An employee still reads who works with them, and everybody reads their
+  own name.
+  """
+  def named(frames, sid) do
+    if Enum.any?(frames, fn {_, data} -> named?(data) end) do
+      labels = Rooms.labels(sid)
 
-  # The engine knows nobody's name if somebody outside can see the file. An employee still
-  # reads who works with them, and everybody reads their own name.
-  defp named(messages, state) do
-    if Enum.any?(messages, fn {_, data} -> named?(data) end) do
-      labels = Rooms.labels(state.sid)
-
-      for {kind, data} <- messages,
+      for {kind, data} <- frames,
           do: {kind, if(labels, do: with_names(data, labels), else: data)}
     else
-      messages
+      frames
     end
   end
 
@@ -235,15 +210,38 @@ defmodule PerimetrCloud.Office.Relay do
 
   defp name(value, _), do: value
 
-  defp to_engine(frame, state, messages) do
-    with {:ok, ws, data} <- Mint.WebSocket.encode(state.ws, frame),
-         {:ok, conn} <- Mint.WebSocket.stream_request_body(state.conn, state.ref, data) do
-      {:push, messages, %{state | ws: ws, conn: conn}}
-    else
-      _ -> {:stop, :normal, state}
+  @doc """
+  Whether a message to the engine may carry an edit: everything but what is known to carry
+  none. Whose edits are still unsaved decides whose name the document is saved under, so
+  another spelling of the same message must not hide one.
+  """
+  def change?(packet) when packet in @control, do: false
+  def change?(packet) when byte_size(packet) > @read, do: true
+
+  def change?("4" <> <<kind, json::binary>>) when kind in ~c"02" do
+    case {kind, Jason.decode(json, objects: :ordered_objects)} do
+      {?2, {:ok, ["message", data]}} -> not service?(data)
+      # The first message may come with the connection.
+      {?0, {:ok, %Jason.OrderedObject{} = auth}} -> not Enum.all?(all(auth, "data"), &service?/1)
+      _ -> true
     end
   end
 
-  defp allowed?(%{sid: sid, key: key}), do: Rooms.auth(sid) == {:ok, key}
+  def change?(_), do: true
+
+  defp service?(%Jason.OrderedObject{} = data) do
+    case all(data, "type") do
+      # With an index it takes back edits that the engine has already.
+      ["unLockDocument"] -> Enum.all?(all(data, "deleteIndex"), &(&1 in [nil, -1]))
+      [type] -> type in @service
+      _ -> false
+    end
+  end
+
+  defp service?(_), do: false
+
+  # Readers of JSON differ in which of two equal names counts.
+  defp all(%{values: values}, name), do: for({^name, value} <- values, do: value)
+
   defp refuse(state), do: {:stop, :normal, 1008, state}
 end

@@ -156,6 +156,49 @@ defmodule PerimetrCloud.LaunchdTest do
     Install.stop!(c.cfg)
   end
 
+  test "a stop waits for the nightly copy that the running service makes", c do
+    Install.start!(c.cfg)
+    Host.set(:log, [])
+    Process.register(self(), :launchd_test)
+
+    defmodule SlowCopies do
+      def scheduled(_) do
+        send(:launchd_test, {:copying, self()})
+        receive do: (:finish -> :ok)
+      end
+    end
+
+    cloud = Application.get_env(:perimetr_base, :cloud)
+    Application.put_env(:perimetr_base, :cloud, Keyword.put(cloud, :backup, SlowCopies))
+    {:ok, service} = PerimetrCloud.Nightly.start_link(home: c.home, copy_first: 1)
+    assert_receive {:copying, copy}, 5000
+
+    stop =
+      Task.async(fn ->
+        text = capture_io(fn -> Install.stop!(c.cfg) end)
+        send(:launchd_test, :stopped)
+        text
+      end)
+
+    refute_receive :stopped, 1500
+    refute Enum.any?(Host.get(:log), &match?(["bootout" | _], &1))
+    send(copy, :finish)
+    assert Task.await(stop) == "A copy is being made; the server stops after it\n"
+    assert Host.get(:loaded) == nil
+    GenServer.stop(service)
+  end
+
+  test "a mark that a broken service left stops nothing", c do
+    Install.start!(c.cfg)
+    File.write!(Path.join(c.home, "copying.txt"), "copy")
+    assert PerimetrCloud.Nightly.copying?(c.home)
+    Host.set(:state, "spawn scheduled")
+    assert capture_io(fn -> Install.stop!(c.cfg) end) == ""
+    assert Host.get(:loaded) == nil
+    # Not loaded at all: the same.
+    assert capture_io(fn -> Install.stop!(c.cfg) end) == ""
+  end
+
   test "removal keeps the documents, and the service can come back", c do
     Install.start!(c.cfg)
     capture_io(fn -> Install.uninstall(Install.load!(c.home)) end)

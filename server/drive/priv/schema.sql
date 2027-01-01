@@ -84,6 +84,9 @@ CREATE TABLE perimetr_drive.versions (
     payload bytea CHECK (octet_length(payload) <= 1048576),
     upload_id text COLLATE "C",
     object_size bigint,
+    -- NULL if nobody knows it: the version is older than this column. There is no default, so a
+    -- program that does not know the column leaves it empty, and not with a wrong time.
+    created timestamptz,
     size bigint GENERATED ALWAYS AS (coalesce(object_size, octet_length(payload)::bigint)) STORED,
     CHECK ((payload IS NOT NULL AND upload_id IS NULL AND object_size IS NULL)
         OR (payload IS NULL AND upload_id IS NOT NULL AND object_size IS NOT NULL

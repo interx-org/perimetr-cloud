@@ -31,6 +31,6 @@ defmodule PerimetrBase.ScriptsTest do
   test "every script is found" do
     assert Enum.sort(@scripts) ==
              ~w(drive_upload.mjs file_text.mjs guest_upload.mjs js/markdown.mjs
-                office_keep_letters.mjs office_limit.mjs office_pictures.mjs)
+                office_keep_letters.mjs office_limit.mjs office_pictures.mjs office_watch.mjs)
   end
 end

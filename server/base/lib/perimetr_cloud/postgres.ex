@@ -461,8 +461,25 @@ defmodule PerimetrCloud.Postgres do
   def permit!(state, port, ident) do
     session(state, port, ident, @app, fn run ->
       run.("GRANT UPDATE(owner_id) ON perimetr_drive.nodes TO #{@app}")
+      # See `priv/schema.sql`. What is there already stays without a time.
+      column!(run, "perimetr_drive.versions", "created", "timestamptz")
     end)
 
+    :ok
+  end
+
+  @doc """
+  Adds a column that an earlier release did not have. `run` executes one statement and
+  returns its rows.
+
+  ALTER TABLE asks for the whole table even when there is nothing to add. It then waits for
+  the end of a VACUUM, and everybody who opens a file waits behind it. So this looks first.
+  """
+  def column!(run, table, column, type) do
+    known =
+      "SELECT 1 FROM pg_attribute WHERE attrelid='#{table}'::regclass AND attname='#{column}'"
+
+    if run.(known) == [], do: run.("ALTER TABLE #{table} ADD COLUMN #{column} #{type}")
     :ok
   end
 
